@@ -525,3 +525,464 @@ fn write_id_monotonicity_and_oldest_tracking() {
     assert_eq!(w6.number, 6);
     assert_eq!(w6.oldest, 6);
 }
+
+#[cfg(feature = "serde")]
+mod serde_tests {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use tremula::cbor::{decode_value, encode_value};
+    use tremula::{from_value, to_value, tremula_map, TremulaError, Value};
+
+    mod raw_bytes {
+        use std::fmt;
+
+        use serde::de::{self, Visitor};
+        use serde::{Deserializer, Serializer};
+
+        pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            serializer.serialize_bytes(bytes)
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct BytesVisitor;
+
+            impl<'de> Visitor<'de> for BytesVisitor {
+                type Value = Vec<u8>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a byte buffer or sequence of bytes")
+                }
+
+                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    Ok(v.to_vec())
+                }
+
+                fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    Ok(v)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: de::SeqAccess<'de>,
+                {
+                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                    while let Some(b) = seq.next_element::<u8>()? {
+                        out.push(b);
+                    }
+                    Ok(out)
+                }
+            }
+
+            deserializer.deserialize_byte_buf(BytesVisitor)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct Primitives {
+        b: bool,
+        i_8: i8,
+        i_16: i16,
+        i_32: i32,
+        i_64: i64,
+        u_8: u8,
+        u_16: u16,
+        u_32: u32,
+        u_64: u64,
+        f_32: f32,
+        f_64: f64,
+        ch: char,
+        s: String,
+        unit: (),
+    }
+
+    #[test]
+    fn serde_primitives_and_cbor_roundtrip() {
+        let orig = Primitives {
+            b: true,
+            i_8: -128,
+            i_16: -32_000,
+            i_32: -1_000_000,
+            i_64: i64::MIN,
+            u_8: 255,
+            u_16: 65_535,
+            u_32: u32::MAX,
+            u_64: i64::MAX as u64,
+            f_32: 1.5,
+            f_64: 123.456_789,
+            ch: 'λ',
+            s: "tremula".to_owned(),
+            unit: (),
+        };
+
+        let val = to_value(&orig).unwrap();
+        // Verify full wire CBOR round-trip too.
+        let cbor = encode_value(&val);
+        let decoded_val = decode_value(&cbor).unwrap();
+        let roundtripped: Primitives = from_value(decoded_val).unwrap();
+        assert_eq!(roundtripped, orig);
+
+        // Int widens seamlessly into f64/f32, and Value::Time deserializes into String.
+        assert_eq!(from_value::<f64>(Value::Int(42)).unwrap(), 42.0);
+        assert_eq!(from_value::<f32>(Value::Int(-7)).unwrap(), -7.0);
+        assert_eq!(
+            from_value::<String>(Value::time("2026-01-02T03:04:05Z")).unwrap(),
+            "2026-01-02T03:04:05Z"
+        );
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct CartItem {
+        sku: String,
+        qty: u32,
+        price_cents: i64,
+    }
+
+    fn default_role() -> String {
+        "member".to_owned()
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct UserSession {
+        #[serde(rename = "user_name")]
+        user: String,
+        #[serde(default)]
+        views: i64,
+        #[serde(default = "default_role")]
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nickname: Option<String>,
+        cart: Vec<CartItem>,
+        metadata: BTreeMap<String, String>,
+    }
+
+    #[test]
+    fn serde_nested_structs_rename_default_and_options() {
+        let session = UserSession {
+            user: "alice".to_owned(),
+            views: 3,
+            role: "admin".to_owned(),
+            nickname: None,
+            cart: vec![
+                CartItem {
+                    sku: "KB-01".to_owned(),
+                    qty: 1,
+                    price_cents: 12_900,
+                },
+                CartItem {
+                    sku: "MS-02".to_owned(),
+                    qty: 2,
+                    price_cents: 4_500,
+                },
+            ],
+            metadata: BTreeMap::from([("region".to_owned(), "us-east".to_owned())]),
+        };
+
+        let val = to_value(&session).unwrap();
+        let map = val.as_map().unwrap();
+        assert_eq!(map.get("user_name"), Some(&Value::from("alice")));
+        assert!(!map.contains_key("user"));
+        assert!(!map.contains_key("nickname"));
+
+        let decoded: UserSession = from_value(val).unwrap();
+        assert_eq!(decoded, session);
+
+        // Missing defaulted fields + explicit null for Option<T>.
+        let sparse = Value::Map(tremula_map! {
+            "user_name" => "bob",
+            "nickname" => Value::Null,
+            "cart" => Value::Array(vec![]),
+            "metadata" => Value::Map(BTreeMap::new()),
+        });
+        let bob: UserSession = from_value(sparse).unwrap();
+        assert_eq!(bob.user, "bob");
+        assert_eq!(bob.views, 0);
+        assert_eq!(bob.role, "member");
+        assert_eq!(bob.nickname, None);
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    enum Event {
+        Ping,
+        Score(i64),
+        Point(i32, i32),
+        Resize { width: u32, height: u32 },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum TaggedEvent {
+        Created { id: u64 },
+        Deleted { id: u64, reason: String },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum StringOrInt {
+        Int(i64),
+        Str(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct NewtypeId(u64);
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct TuplePair(String, i32);
+
+    #[test]
+    fn serde_enums_newtypes_and_tuples() {
+        for ev in [
+            Event::Ping,
+            Event::Score(99),
+            Event::Point(-4, 12),
+            Event::Resize {
+                width: 1920,
+                height: 1080,
+            },
+        ] {
+            let val = to_value(&ev).unwrap();
+            let back: Event = from_value(val).unwrap();
+            assert_eq!(back, ev);
+        }
+
+        // Verify externally tagged shapes.
+        assert_eq!(to_value(&Event::Ping).unwrap(), Value::from("Ping"));
+        assert_eq!(
+            to_value(&Event::Score(7)).unwrap(),
+            Value::Map(tremula_map! { "Score" => 7 })
+        );
+
+        // Internally tagged enum.
+        let tagged = TaggedEvent::Deleted {
+            id: 42,
+            reason: "expired".to_owned(),
+        };
+        let tagged_val = to_value(&tagged).unwrap();
+        assert_eq!(
+            tagged_val.as_map().unwrap().get("kind"),
+            Some(&Value::from("deleted"))
+        );
+        assert_eq!(from_value::<TaggedEvent>(tagged_val).unwrap(), tagged);
+
+        // Untagged enum.
+        assert_eq!(
+            from_value::<StringOrInt>(Value::Int(10)).unwrap(),
+            StringOrInt::Int(10)
+        );
+        assert_eq!(
+            from_value::<StringOrInt>(Value::from("hi")).unwrap(),
+            StringOrInt::Str("hi".to_owned())
+        );
+
+        // Newtype struct, tuple struct, and plain tuple.
+        let id = NewtypeId(1234);
+        assert_eq!(to_value(&id).unwrap(), Value::Int(1234));
+        assert_eq!(from_value::<NewtypeId>(Value::Int(1234)).unwrap(), id);
+
+        let pair = TuplePair("x".to_owned(), -5);
+        let pair_val = to_value(&pair).unwrap();
+        assert_eq!(from_value::<TuplePair>(pair_val).unwrap(), pair);
+
+        let tup = ("a".to_owned(), 1i32, true);
+        let tup_val = to_value(&tup).unwrap();
+        assert_eq!(from_value::<(String, i32, bool)>(tup_val).unwrap(), tup);
+    }
+
+    #[test]
+    fn serde_maps_and_sets_from_set_or_array() {
+        // HashMap<String, i32> & BTreeMap<i32, String> (integer keys)
+        let mut hmap = HashMap::new();
+        hmap.insert("one".to_owned(), 1);
+        hmap.insert("two".to_owned(), 2);
+        let hmap_val = to_value(&hmap).unwrap();
+        assert_eq!(from_value::<HashMap<String, i32>>(hmap_val).unwrap(), hmap);
+
+        let imap = BTreeMap::from([(10i32, "ten".to_owned()), (20, "twenty".to_owned())]);
+        let imap_val = to_value(&imap).unwrap();
+        assert_eq!(from_value::<BTreeMap<i32, String>>(imap_val).unwrap(), imap);
+
+        // HashSet and BTreeSet deserialize seamlessly from BOTH Value::Set (Tag 258) and Value::Array!
+        let tag_set = Value::Set(vec![Value::from("rust"), Value::from("cbor")]);
+        let as_hash: HashSet<String> = from_value(tag_set.clone()).unwrap();
+        let as_btree: BTreeSet<String> = from_value(tag_set.clone()).unwrap();
+        let as_vec: Vec<String> = from_value(tag_set).unwrap();
+        assert_eq!(
+            as_hash,
+            HashSet::from(["rust".to_owned(), "cbor".to_owned()])
+        );
+        assert_eq!(
+            as_btree,
+            BTreeSet::from(["rust".to_owned(), "cbor".to_owned()])
+        );
+        assert_eq!(as_vec, vec!["rust".to_owned(), "cbor".to_owned()]);
+
+        // Serializing BTreeSet -> Value::Array -> BTreeSet / HashSet round-trip.
+        let arr_val = to_value(&as_btree).unwrap();
+        assert!(matches!(arr_val, Value::Array(_)));
+        assert_eq!(from_value::<BTreeSet<String>>(arr_val).unwrap(), as_btree);
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct BinaryDoc {
+        #[serde(with = "raw_bytes")]
+        blob: Vec<u8>,
+        plain: Vec<u8>,
+    }
+
+    #[test]
+    fn serde_bytes_and_vec_u8() {
+        let doc = BinaryDoc {
+            blob: vec![0xde, 0xad, 0xbe, 0xef],
+            plain: vec![1, 2, 3, 4],
+        };
+        let val = to_value(&doc).unwrap();
+        let map = val.as_map().unwrap();
+        assert_eq!(
+            map.get("blob"),
+            Some(&Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]))
+        );
+        assert_eq!(
+            map.get("plain"),
+            Some(&Value::Array(vec![
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(3),
+                Value::Int(4),
+            ]))
+        );
+
+        let decoded: BinaryDoc = from_value(val).unwrap();
+        assert_eq!(decoded, doc);
+
+        // Plain Vec<u8> also seamlessly deserializes directly from Value::Bytes!
+        let from_raw: Vec<u8> = from_value(Value::Bytes(vec![9, 8, 7])).unwrap();
+        assert_eq!(from_raw, vec![9, 8, 7]);
+
+        // And serde_bytes-style deserialize_byte_buf also accepts Value::Array of u8 ints!
+        let array_doc = Value::Map(tremula_map! {
+            "blob" => Value::Array(vec![Value::Int(0x0a), Value::Int(0x0b)]),
+            "plain" => Value::Bytes(vec![0x0c, 0x0d]),
+        });
+        let cross: BinaryDoc = from_value(array_doc).unwrap();
+        assert_eq!(cross.blob, vec![0x0a, 0x0b]);
+        assert_eq!(cross.plain, vec![0x0c, 0x0d]);
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct Envelope {
+        id: String,
+        payload: Value,
+    }
+
+    #[test]
+    fn serde_value_serialize_and_deserialize() {
+        let original = Value::Map(tremula_map! {
+            "null" => Value::Null,
+            "bool" => true,
+            "int" => -42i64,
+            "float" => 2.5f64,
+            "str" => "hello",
+            "bytes" => Value::Bytes(vec![1, 2, 3]),
+            "arr" => Value::Array(vec![Value::Int(1), Value::from("two")]),
+        });
+
+        let reserialized = to_value(&original).unwrap();
+        assert_eq!(reserialized, original);
+        let redeserialized: Value = from_value(reserialized).unwrap();
+        assert_eq!(redeserialized, original);
+
+        let env = Envelope {
+            id: "e1".to_owned(),
+            payload: original,
+        };
+        let env_val = to_value(&env).unwrap();
+        let env_back: Envelope = from_value(env_val).unwrap();
+        assert_eq!(env_back, env);
+    }
+
+    #[test]
+    fn serde_error_reporting() {
+        // Missing required field
+        let missing = Value::Map(tremula_map! { "sku" => "X1", "qty" => 1 });
+        let err = from_value::<CartItem>(missing).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(_)));
+        assert!(err.to_string().contains("price_cents"));
+
+        // Type mismatch
+        let wrong_type = Value::Map(tremula_map! {
+            "sku" => "X1",
+            "qty" => "not-a-number",
+            "price_cents" => 100,
+        });
+        let err = from_value::<CartItem>(wrong_type).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(_)));
+
+        // Integer overflow on serialize (u64 > i64::MAX) and deserialize (negative -> u32, >255 -> u8)
+        let err = to_value(&u64::MAX).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(_)));
+        let err = from_value::<u32>(Value::Int(-1)).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(_)));
+        let err = from_value::<u8>(Value::Int(300)).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(_)));
+
+        // Extra trailing elements in tuple
+        let err = from_value::<(i32, i32)>(Value::Array(vec![
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3),
+        ]))
+        .unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(_)));
+
+        // Non-scalar map key rejected cleanly
+        let mut bad_map = BTreeMap::new();
+        bad_map.insert(vec![1, 2], "val");
+        let err = to_value(&bad_map).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(_)));
+
+        // Empty or multi-entry map for externally tagged enum
+        assert!(matches!(
+            from_value::<Event>(Value::Map(BTreeMap::new())),
+            Err(TremulaError::Serde(_))
+        ));
+        assert!(matches!(
+            from_value::<Event>(Value::Map(
+                tremula_map! { "Score" => 1, "Ping" => Value::Null }
+            )),
+            Err(TremulaError::Serde(_))
+        ));
+
+        // Custom Serialize error propagation
+        struct FailingSer;
+        impl Serialize for FailingSer {
+            fn serialize<S: Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        let err = to_value(&FailingSer).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(ref m) if m == "boom"));
+
+        // Custom Deserialize error propagation
+        #[derive(Debug)]
+        struct FailingDe;
+        impl<'de> Deserialize<'de> for FailingDe {
+            fn deserialize<D: Deserializer<'de>>(_d: D) -> Result<Self, D::Error> {
+                Err(serde::de::Error::custom("kaboom"))
+            }
+        }
+        let err = from_value::<FailingDe>(Value::Null).unwrap_err();
+        assert!(matches!(err, TremulaError::Serde(ref m) if m == "kaboom"));
+    }
+}

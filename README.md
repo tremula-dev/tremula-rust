@@ -7,6 +7,7 @@ Official async Rust client SDK for [Tremula](https://github.com/stephenbelanger/
 - **Native binary CBOR wire protocol** — self-contained restricted RFC 8949 CBOR codec with first-class support for Tag 258 Sets and Tag 0 / Tag 1 RFC 3339 Timestamps.
 - **Async multiplexed `Client`** — built on `tokio` with TCP (`TCP_NODELAY`), TLS (`rustls`), and Unix domain socket transports, out-of-order reply demultiplexing, coalesced `pipeline`, `NO_REPLY` fire-and-forget writes, prepared path handles (`"PH"`), and live push subscriptions (`watch`, `stream_follow`, `live_query`).
 - **Topology-aware `ClusterClient`** — automatic `cluster.topology` discovery and refresh, FNV-1a 64-bit slot routing with namespace shard-depth rules, 1,500 ms read-your-writes stickiness, per-slot idempotent `write_id` failover retries, and parallel multi-slot pipelining.
+- **First-class `serde` object mapping** — enabled by default via the `serde` feature (opt out with `default-features = false`), providing `to_value` / `from_value`, `Serialize` + `Deserialize` for `Value`, and typed `get_as`, `get_as_with_consistency`, `set_typed`, and `merge_typed` on both `Client` and `ClusterClient`.
 - **Full Tremula operation surface** — tree CRUD, filter queries, atomic guarded batches, fenced leases, lists, sets, sorted sets, streams + consumer groups, Bloom filters, HyperLogLog, time series + aggregation, bitmaps, and secondary indexes.
 
 ## Installation
@@ -102,6 +103,57 @@ async fn main() -> tremula::Result<()> {
     Ok(())
 }
 ```
+
+## `serde` Object Mapping
+
+The `serde` feature is enabled by default (disable it with `default-features = false` in `Cargo.toml` if you only need untyped `Value` operations). Both `Client` and `ClusterClient` support typed reads, writes, and partial merges directly to/from any `Serialize` / `Deserialize` Rust type, while still letting you surgically mutate nested paths on the server:
+
+```rust
+use serde::{Deserialize, Serialize};
+use tremula::{Client, SetOptions};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CartItem {
+    sku: String,
+    qty: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Session {
+    user: String,
+    #[serde(default)]
+    views: i64,
+    cart: Vec<CartItem>,
+}
+
+#[tokio::main]
+async fn main() -> tremula::Result<()> {
+    let client = Client::connect("127.0.0.1", 7420).await?;
+
+    let session = Session {
+        user: "alice".into(),
+        views: 0,
+        cart: vec![CartItem { sku: "KB-01".into(), qty: 1 }],
+    };
+
+    client
+        .set_typed("sessions.s1", &session, SetOptions::new().ttl_ms(60_000))
+        .await?;
+
+    // Surgically update a nested field without rewriting the whole document
+    client.incr("sessions.s1.views", 1).await?;
+
+    if let Some(updated) = client.get_as::<Session>("sessions.s1").await? {
+        assert_eq!(updated.views, 1);
+        assert_eq!(updated.cart.len(), 1);
+    }
+
+    client.close();
+    Ok(())
+}
+```
+
+You can also convert values directly in memory with `tremula::to_value` and `tremula::from_value`, and `Value` itself implements `serde::Serialize` and `serde::Deserialize`.
 
 ## Running Tests
 

@@ -22,6 +22,9 @@ pub enum TremulaError {
     Closed(String),
     /// Request or operation timed out.
     Timeout,
+    /// Serde serialization or deserialization error when converting to/from [`crate::Value`].
+    #[cfg(feature = "serde")]
+    Serde(String),
 }
 
 impl TremulaError {
@@ -70,6 +73,8 @@ impl fmt::Display for TremulaError {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Closed(msg) => write!(f, "connection closed: {msg}"),
             Self::Timeout => write!(f, "request timed out"),
+            #[cfg(feature = "serde")]
+            Self::Serde(msg) => write!(f, "serde error: {msg}"),
         }
     }
 }

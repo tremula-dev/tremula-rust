@@ -981,3 +981,248 @@ async fn cluster_three_node_failover() {
 
     cluster.close().await;
 }
+
+#[cfg(feature = "serde")]
+mod serde_integration {
+    use std::collections::{BTreeSet, HashSet};
+    use std::time::Duration;
+
+    use serde::{Deserialize, Serialize};
+    use tremula::{from_value, Client, ClusterClient, ClusterConfig, SetOptions, Value};
+
+    use super::{
+        allocate_ports, tremula_bin, wait_for_cluster, wait_for_server, ChildGuard, TempDirGuard,
+    };
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct CartItem {
+        sku: String,
+        qty: u32,
+        price_cents: i64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct Session {
+        user: String,
+        views: i64,
+        #[serde(default)]
+        role: String,
+        cart: Vec<CartItem>,
+        #[serde(default)]
+        tags: BTreeSet<String>,
+        #[serde(default)]
+        note: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct SessionPatch {
+        role: String,
+        note: Option<String>,
+    }
+
+    fn sample_session() -> Session {
+        Session {
+            user: "alice".to_owned(),
+            views: 0,
+            role: "user".to_owned(),
+            cart: vec![
+                CartItem {
+                    sku: "KB-01".to_owned(),
+                    qty: 1,
+                    price_cents: 12_900,
+                },
+                CartItem {
+                    sku: "MS-02".to_owned(),
+                    qty: 3,
+                    price_cents: 4_500,
+                },
+            ],
+            tags: BTreeSet::from(["beta".to_owned(), "rust".to_owned()]),
+            note: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standalone_serde_object_mapping() {
+        let Some(bin) = tremula_bin() else {
+            return;
+        };
+        let port = allocate_ports(1)[0];
+        let _server = ChildGuard::spawn(
+            &bin,
+            &[
+                "--host=127.0.0.1".into(),
+                format!("--port={port}"),
+                "--allow-unauthenticated".into(),
+                "--workers=2".into(),
+            ],
+        );
+        wait_for_server(port).await;
+
+        let client = Client::connect("127.0.0.1", port).await.unwrap();
+
+        // Missing path returns Ok(None).
+        assert_eq!(
+            client.get_as::<Session>("sessions.missing").await.unwrap(),
+            None
+        );
+
+        // Store typed Session struct with TTL.
+        let session = sample_session();
+        assert!(client
+            .set_typed("sessions.s1", &session, SetOptions::new().ttl_ms(60_000))
+            .await
+            .unwrap());
+
+        // Surgically increment nested counter on the server.
+        assert_eq!(client.incr("sessions.s1.views", 1).await.unwrap(), 1);
+
+        // Fetch back as typed Session and verify views == 1 and nested Vec<CartItem>.
+        let loaded = client
+            .get_as::<Session>("sessions.s1")
+            .await
+            .unwrap()
+            .expect("session should exist");
+        assert_eq!(loaded.user, "alice");
+        assert_eq!(loaded.views, 1);
+        assert_eq!(loaded.role, "user");
+        assert_eq!(loaded.cart, session.cart);
+        assert_eq!(loaded.tags, session.tags);
+        assert_eq!(loaded.note, None);
+
+        // Merge typed patch without clobbering views or cart.
+        let patch = SessionPatch {
+            role: "admin".to_owned(),
+            note: Some("vip".to_owned()),
+        };
+        assert!(client
+            .merge_typed("sessions.s1", &patch, SetOptions::new())
+            .await
+            .unwrap());
+
+        let after_merge = client
+            .get_as_with_consistency::<Session>("sessions.s1", Some("primary"))
+            .await
+            .unwrap()
+            .expect("session after merge");
+        assert_eq!(after_merge.views, 1);
+        assert_eq!(after_merge.role, "admin");
+        assert_eq!(after_merge.note.as_deref(), Some("vip"));
+        assert_eq!(after_merge.cart, session.cart);
+
+        // Verify CBOR Tag 258 Set deserializes seamlessly into HashSet<String>.
+        client
+            .set_add("sets.roles", vec![Value::from("admin"), Value::from("ops")])
+            .await
+            .unwrap();
+        let raw_set = client
+            .call("set.members", Some("sets.roles"), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(raw_set, Value::Set(_)));
+        let roles: HashSet<String> = from_value(raw_set).unwrap();
+        assert_eq!(roles, HashSet::from(["admin".to_owned(), "ops".to_owned()]));
+
+        client.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cluster_serde_object_mapping() {
+        let Some(bin) = tremula_bin() else {
+            return;
+        };
+
+        let tmp = TempDirGuard::new("tremula-rust-serde-cluster");
+        let store_uri = format!("file://{}", tmp.path.display());
+        let ports = allocate_ports(3);
+
+        let _nodes: Vec<ChildGuard> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, &port)| {
+                ChildGuard::spawn(
+                    &bin,
+                    &[
+                        "--host=127.0.0.1".into(),
+                        format!("--port={port}"),
+                        format!("--node-name=node{}", i + 1),
+                        format!("--store={store_uri}"),
+                        "--no-journal".into(),
+                        "--shard-depth=sessions=2".into(),
+                        "--failover-timeout=60".into(),
+                        "--allow-unauthenticated".into(),
+                        "--workers=4".into(),
+                    ],
+                )
+            })
+            .collect();
+
+        wait_for_cluster(&ports, 3).await;
+
+        let seeds: Vec<(String, u16)> =
+            ports.iter().map(|&p| ("127.0.0.1".to_owned(), p)).collect();
+        let cluster = ClusterClient::connect_with_config(
+            ClusterConfig::new(seeds).with_write_timeout(Duration::from_secs(15)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            cluster.get_as::<Session>("sessions.missing").await.unwrap(),
+            None
+        );
+
+        let session = sample_session();
+        assert!(cluster
+            .set_typed(
+                "sessions.s1",
+                &session,
+                SetOptions::new().consistency("durable"),
+            )
+            .await
+            .unwrap());
+
+        assert_eq!(
+            cluster
+                .incr_with_consistency("sessions.s1.views", 1, Some("durable"))
+                .await
+                .unwrap(),
+            1
+        );
+
+        let loaded = cluster
+            .get_as::<Session>("sessions.s1")
+            .await
+            .unwrap()
+            .expect("cluster session should exist");
+        assert_eq!(loaded.user, "alice");
+        assert_eq!(loaded.views, 1);
+        assert_eq!(loaded.cart, session.cart);
+        assert_eq!(loaded.tags, session.tags);
+
+        let patch = SessionPatch {
+            role: "owner".to_owned(),
+            note: Some("migrated".to_owned()),
+        };
+        assert!(cluster
+            .merge_typed(
+                "sessions.s1",
+                &patch,
+                SetOptions::new().consistency("durable"),
+            )
+            .await
+            .unwrap());
+
+        let after_merge = cluster
+            .get_as_with_consistency::<Session>("sessions.s1", Some("primary"))
+            .await
+            .unwrap()
+            .expect("cluster session after merge");
+        assert_eq!(after_merge.views, 1);
+        assert_eq!(after_merge.role, "owner");
+        assert_eq!(after_merge.note.as_deref(), Some("migrated"));
+        assert_eq!(after_merge.cart, session.cart);
+
+        cluster.close().await;
+    }
+}

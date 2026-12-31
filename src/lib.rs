@@ -10,6 +10,8 @@ pub mod cluster;
 pub mod error;
 pub mod frame;
 pub mod router;
+#[cfg(feature = "serde")]
+pub mod serde_impl;
 pub mod subscription;
 pub mod value;
 
@@ -29,5 +31,7 @@ pub use frame::{
 pub use router::{
     extract_leading_keys, fnv1a_64_segments, RouteResult, ShardRouter, DEFAULT_SLOTS,
 };
+#[cfg(feature = "serde")]
+pub use serde_impl::{from_value, to_value};
 pub use subscription::Subscription;
 pub use value::{Map, Value};
