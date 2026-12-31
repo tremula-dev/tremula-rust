@@ -82,6 +82,11 @@ impl Subscription {
             .flatten()
     }
 
+    /// Whether this is the subscription that has this flag.
+    pub(crate) fn has_flag(&self, flag: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.lagged, flag)
+    }
+
     /// Closes the local receiving end of the subscription channel.
     pub(crate) fn close_local(&mut self) {
         self.rx.close();

@@ -527,7 +527,9 @@ impl BatchGuard {
 }
 
 struct SubscriptionEntry {
-    tx: mpsc::Sender<Value>,
+    /// Nothing once the subscriber has missed events, or isn't there any more. The id stays taken until the
+    /// server has confirmed that it sends nothing else for it.
+    tx: Option<mpsc::Sender<Value>>,
     lagged: Arc<AtomicBool>,
 }
 
@@ -604,6 +606,12 @@ impl ClientInner {
         state.close_reason = Some(reason);
         state.pending.clear();
         state.subscriptions.clear();
+        drop(state);
+        // Without its writing half, the stream is closed even if somebody still has a clone of this client.
+        // Whoever is writing at the moment does this instead.
+        if let Ok(mut writer) = self.writer.try_lock() {
+            *writer = Box::new(tokio::io::sink());
+        }
     }
 
     fn closed_error(&self) -> TremulaError {
@@ -614,6 +622,21 @@ impl ClientInner {
                 .clone()
                 .unwrap_or_else(|| "connection closed".into()),
         )
+    }
+}
+
+/// Closes the connection if a caller gives up in the middle of a frame, because nothing valid can follow that.
+struct WriteProgress<'a> {
+    inner: &'a ClientInner,
+    written: usize,
+    total: usize,
+}
+
+impl Drop for WriteProgress<'_> {
+    fn drop(&mut self) {
+        if self.written > 0 && self.written < self.total {
+            self.inner.shut_down("a request was given up in the middle");
+        }
     }
 }
 
@@ -954,15 +977,29 @@ impl Client {
 
     async fn write_all_flushed(&self, bytes: &[u8]) -> Result<()> {
         let mut writer = self.inner.writer.lock().await;
-        if let Err(err) = writer.write_all(bytes).await {
+        let mut progress = WriteProgress {
+            inner: &self.inner,
+            written: 0,
+            total: bytes.len(),
+        };
+        let outcome = async {
+            while progress.written < progress.total {
+                let count = writer.write(&bytes[progress.written..]).await?;
+                if count == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                progress.written += count;
+            }
+            writer.flush().await
+        }
+        .await;
+        if let Err(err) = &outcome {
             self.inner.shut_down(format!("write failed: {err}"));
-            return Err(TremulaError::Io(err));
         }
-        if let Err(err) = writer.flush().await {
-            self.inner.shut_down(format!("flush failed: {err}"));
-            return Err(TremulaError::Io(err));
+        if self.is_closed() {
+            *writer = Box::new(tokio::io::sink());
         }
-        Ok(())
+        Ok(outcome?)
     }
 
     // --- Live Push Subscriptions ---
@@ -1027,7 +1064,7 @@ impl Client {
             state.subscriptions.insert(
                 id,
                 SubscriptionEntry {
-                    tx: event_tx,
+                    tx: Some(event_tx),
                     lagged: Arc::clone(&lagged),
                 },
             );
@@ -1086,13 +1123,14 @@ impl Client {
     /// Ends an active subscription. Returns `false` if it had already ended.
     pub async fn unsubscribe(&self, sub: &mut Subscription) -> Result<bool> {
         let id = sub.id();
-        let active = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .subscriptions
-            .contains_key(&id);
+        // Once it has ended, its id may belong to another subscription.
+        let active = {
+            let state = self.inner.state.lock().unwrap();
+            state
+                .subscriptions
+                .get(&id)
+                .is_some_and(|entry| entry.tx.is_some() && sub.has_flag(&entry.lagged))
+        };
         if !active {
             sub.close_local();
             return Ok(false);
@@ -2039,23 +2077,17 @@ async fn reader_loop<R: AsyncRead + Unpin>(mut reader: BufReader<R>, weak: Weak<
                 let mut should_unsubscribe = false;
                 {
                     let mut state = inner.state.lock().unwrap();
-                    if let Some(entry) = state.subscriptions.get(&frame.id) {
-                        match entry.tx.try_send(value) {
-                            Ok(()) => {
-                                if end_of_stream {
-                                    state.subscriptions.remove(&frame.id);
-                                }
-                            }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
+                    if let Some(entry) = state.subscriptions.get_mut(&frame.id) {
+                        if let Some(Err(err)) = entry.tx.as_ref().map(|tx| tx.try_send(value)) {
+                            if matches!(err, mpsc::error::TrySendError::Full(_)) {
                                 entry.lagged.store(true, Ordering::Release);
-                                state.subscriptions.remove(&frame.id);
-                                should_unsubscribe = !end_of_stream;
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                state.subscriptions.remove(&frame.id);
-                                should_unsubscribe = !end_of_stream;
-                            }
+                            entry.tx = None;
+                            should_unsubscribe = !end_of_stream;
                         }
+                    }
+                    if end_of_stream {
+                        state.subscriptions.remove(&frame.id);
                     }
                 }
 
@@ -2063,14 +2095,11 @@ async fn reader_loop<R: AsyncRead + Unpin>(mut reader: BufReader<R>, weak: Weak<
                     let client = Client { inner };
                     let sub_id = frame.id;
                     tokio::spawn(async move {
-                        let _ = client
-                            .call(
-                                "unsubscribe",
-                                None,
-                                Some(Value::Int(i64::from(sub_id))),
-                                None,
-                            )
-                            .await;
+                        let request = Request::new("unsubscribe").with_value(i64::from(sub_id));
+                        if client.call_request(&request).await.is_ok() {
+                            let mut state = client.inner.state.lock().unwrap();
+                            state.subscriptions.remove(&sub_id);
+                        }
                     });
                 }
             }

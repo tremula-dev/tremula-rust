@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinSet;
 
 use crate::client::{
@@ -296,7 +297,8 @@ struct ClusterInner {
     snapshot: RwLock<Arc<TopologySnapshot>>,
     failed: RwLock<HashMap<String, i64>>,
     peers: AsyncMutex<HashMap<String, Client>>,
-    refresh_state: AsyncMutex<Option<Arc<Notify>>>,
+    /// Closed when the refresh that is going on is done or given up.
+    refreshing: StdMutex<Option<watch::Receiver<()>>>,
     slot_write_ids: RwLock<HashMap<usize, Arc<WriteIdTracker>>>,
     scatter_write_ids: Arc<WriteIdTracker>,
     rr_counter: AtomicU64,
@@ -633,7 +635,7 @@ impl ClusterClient {
             snapshot: RwLock::new(initial_snap),
             failed: RwLock::new(HashMap::new()),
             peers: AsyncMutex::new(HashMap::new()),
-            refresh_state: AsyncMutex::new(None),
+            refreshing: StdMutex::new(None),
             slot_write_ids: RwLock::new(HashMap::new()),
             scatter_write_ids: Arc::new(WriteIdTracker::new(format!("{run_id}.all"))),
             rr_counter: AtomicU64::new(1),
@@ -759,29 +761,28 @@ impl ClusterClient {
         }))
     }
 
+    /// Like `refresh`, but everybody who needs it at the same time shares one.
     async fn refresh_together(&self) {
-        let (notify, is_leader) = {
-            let mut guard = self.inner.refresh_state.lock().await;
-            if let Some(existing) = guard.as_ref() {
-                (Arc::clone(existing), false)
-            } else {
-                let n = Arc::new(Notify::new());
-                *guard = Some(Arc::clone(&n));
-                (n, true)
+        let (mut done, mine) = {
+            let mut refreshing = self.inner.refreshing.lock().unwrap();
+            match refreshing.as_ref().filter(|r| r.has_changed().is_ok()) {
+                Some(current) => (current.clone(), None),
+                None => {
+                    let (tx, rx) = watch::channel(());
+                    *refreshing = Some(rx.clone());
+                    (rx, Some(tx))
+                }
             }
         };
-
-        if !is_leader {
-            notify.notified().await;
-            return;
+        match mine {
+            // Dropping this wakes the others, also if the caller gives up in the middle.
+            Some(_tx) => {
+                let _ = self.refresh().await;
+            }
+            None => {
+                let _ = done.changed().await;
+            }
         }
-
-        let _ = self.refresh().await;
-        {
-            let mut guard = self.inner.refresh_state.lock().await;
-            *guard = None;
-        }
-        notify.notify_waiters();
     }
 
     async fn try_elsewhere(&self, attempts: usize) {
@@ -794,80 +795,54 @@ impl ClusterClient {
     }
 
     async fn send_request_to(&self, node: &NodeInfo, request: &Request) -> Result<Value> {
-        let peer = match self.inner.get_peer(node).await {
-            Ok(p) => p,
-            Err(err) => {
-                self.inner.record_failure(&node.id);
-                return Err(err);
-            }
-        };
-
-        let fut = peer.call_request(request);
-        tokio::pin!(fut);
-        let mut backoff_ms = PATIENCE_MS;
-
-        loop {
-            tokio::select! {
-                res = &mut fut => {
-                    if let Err(ref err) = res {
-                        if matches!(err, TremulaError::Io(_) | TremulaError::Closed(_) | TremulaError::Timeout) {
-                            self.inner.record_failure(&node.id);
-                            self.inner.evict_peer(&node.id).await;
-                        }
-                    }
-                    return res;
-                }
-                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                    if self.inner.closed.load(Ordering::Acquire) {
-                        return Err(TremulaError::Closed("cluster client closed".into()));
-                    }
-                    self.refresh_together().await;
-                    let still_present = self.inner.snapshot().nodes.contains_key(&node.id);
-                    if !still_present {
-                        self.inner.record_failure(&node.id);
-                        self.inner.evict_peer(&node.id).await;
-                        return Err(TremulaError::Closed(format!(
-                            "cluster node {} was replaced in topology",
-                            node.id
-                        )));
-                    }
-                    backoff_ms = (backoff_ms * 2).min(MAX_REFRESH_BACKOFF_MS);
-                }
-            }
-        }
+        let peer = self.peer(node).await?;
+        self.watch_over(node, peer.call_request(request)).await
     }
 
     async fn send_pipeline_to(&self, node: &NodeInfo, requests: &[Request]) -> Result<Vec<Value>> {
-        let peer = match self.inner.get_peer(node).await {
-            Ok(p) => p,
-            Err(err) => {
-                self.inner.record_failure(&node.id);
-                return Err(err);
-            }
-        };
+        let peer = self.peer(node).await?;
+        self.watch_over(node, peer.pipeline(requests)).await
+    }
 
-        let fut = peer.pipeline(requests);
-        tokio::pin!(fut);
+    async fn peer(&self, node: &NodeInfo) -> Result<Client> {
+        let peer = self.inner.get_peer(node).await;
+        if peer.is_err() {
+            self.inner.record_failure(&node.id);
+        }
+        peer
+    }
+
+    /// Waits for the reply of a node. If that takes long, this looks whether the node has been replaced,
+    /// and fails if so. The request goes on in the meantime: it may still be on its way out.
+    async fn watch_over<T>(
+        &self,
+        node: &NodeInfo,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::pin!(request);
         let mut backoff_ms = PATIENCE_MS;
 
         loop {
+            let look = async {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                if !self.inner.closed.load(Ordering::Acquire) {
+                    self.refresh_together().await;
+                }
+            };
             tokio::select! {
-                res = &mut fut => {
-                    if let Err(ref err) = res {
-                        if matches!(err, TremulaError::Io(_) | TremulaError::Closed(_) | TremulaError::Timeout) {
-                            self.inner.record_failure(&node.id);
-                            self.inner.evict_peer(&node.id).await;
-                        }
+                biased;
+                res = &mut request => {
+                    if let Err(TremulaError::Io(_) | TremulaError::Closed(_) | TremulaError::Timeout) = res {
+                        self.inner.record_failure(&node.id);
+                        self.inner.evict_peer(&node.id).await;
                     }
                     return res;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
+                _ = look => {
                     if self.inner.closed.load(Ordering::Acquire) {
                         return Err(TremulaError::Closed("cluster client closed".into()));
                     }
-                    self.refresh_together().await;
-                    let still_present = self.inner.snapshot().nodes.contains_key(&node.id);
-                    if !still_present {
+                    if !self.inner.snapshot().nodes.contains_key(&node.id) {
                         self.inner.record_failure(&node.id);
                         self.inner.evict_peer(&node.id).await;
                         return Err(TremulaError::Closed(format!(
