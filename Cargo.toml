@@ -1,0 +1,17 @@
+[package]
+name = "tremula"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Stephen Belanger"]
+description = "Official async Rust client SDK for Tremula"
+repository = "https://github.com/stephenbelanger/tremula-rust"
+keywords = ["tremula", "database", "cbor", "async", "tokio"]
+categories = ["database", "network-programming", "asynchronous"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+webpki-roots = "1"

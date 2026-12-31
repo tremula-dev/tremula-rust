@@ -1,0 +1,116 @@
+# tremula-rust
+
+Official async Rust client SDK for [Tremula](https://github.com/stephenbelanger/tremula).
+
+## Features
+
+- **Native binary CBOR wire protocol** — self-contained restricted RFC 8949 CBOR codec with first-class support for Tag 258 Sets and Tag 0 / Tag 1 RFC 3339 Timestamps.
+- **Async multiplexed `Client`** — built on `tokio` with TCP (`TCP_NODELAY`), TLS (`rustls`), and Unix domain socket transports, out-of-order reply demultiplexing, coalesced `pipeline`, `NO_REPLY` fire-and-forget writes, prepared path handles (`"PH"`), and live push subscriptions (`watch`, `stream_follow`, `live_query`).
+- **Topology-aware `ClusterClient`** — automatic `cluster.topology` discovery and refresh, FNV-1a 64-bit slot routing with namespace shard-depth rules, 1,500 ms read-your-writes stickiness, per-slot idempotent `write_id` failover retries, and parallel multi-slot pipelining.
+- **Full Tremula operation surface** — tree CRUD, filter queries, atomic guarded batches, fenced leases, lists, sets, sorted sets, streams + consumer groups, Bloom filters, HyperLogLog, time series + aggregation, bitmaps, and secondary indexes.
+
+## Installation
+
+Add `tremula` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+tremula = "0.1"
+tokio = { version = "1", features = ["full"] }
+```
+
+## Quick Start (Standalone)
+
+```rust
+use tremula::{tremula_map, Client, SetOptions, Value};
+
+#[tokio::main]
+async fn main() -> tremula::Result<()> {
+    let client = Client::connect("127.0.0.1", 7420).await?;
+
+    assert_eq!(client.ping(None).await?, Value::from("pong"));
+
+    client
+        .set_with_options(
+            "sessions.s1",
+            tremula_map! {
+                "user" => "alice",
+                "visits" => 1,
+            },
+            SetOptions::new().ttl_ms(60_000),
+        )
+        .await?;
+
+    let visits = client.incr("sessions.s1.visits", 1).await?;
+    println!("visits = {visits}");
+
+    // Live watch subscription
+    let mut sub = client.watch("sessions.s1").await?;
+    client.set("sessions.s1.role", "admin").await?;
+    if let Some(event) = sub.recv().await {
+        println!("watch event: {event}");
+    }
+    client.unsubscribe(&mut sub).await?;
+
+    client.close();
+    Ok(())
+}
+```
+
+## Quick Start (Cluster)
+
+```rust
+use std::time::Duration;
+use tremula::{ClusterClient, ClusterConfig, Request, SetOptions};
+
+#[tokio::main]
+async fn main() -> tremula::Result<()> {
+    let config = ClusterConfig::new(vec![
+        ("127.0.0.1".into(), 7421),
+        ("127.0.0.1".into(), 7422),
+        ("127.0.0.1".into(), 7423),
+    ])
+    .with_write_timeout(Duration::from_secs(10));
+
+    let cluster = ClusterClient::connect_with_config(config).await?;
+
+    // Durable write with automatic idempotent write_id retries on failover
+    cluster
+        .set_with_options(
+            "sessions.s1.user",
+            "alice",
+            SetOptions::new().consistency("durable"),
+        )
+        .await?;
+
+    // Read-your-writes sticks to the slot primary for 1,500 ms
+    let user = cluster.get("sessions.s1.user").await?;
+    println!("user = {user}");
+
+    // Multi-slot parallel pipeline
+    let replies = cluster
+        .pipeline(&[
+            Request::new("set").with_path("sessions.s1.n").with_value(1),
+            Request::new("set").with_path("sessions.s2.n").with_value(2),
+            Request::new("get").with_path("sessions.s1.n"),
+            Request::new("get").with_path("sessions.s2.n"),
+        ])
+        .await?;
+    println!("pipeline results: {replies:?}");
+
+    cluster.close().await;
+    Ok(())
+}
+```
+
+## Running Tests
+
+```bash
+cargo test
+```
+
+Live integration tests automatically run against `TREMULA_BIN` (defaulting to `../tremula/bin/tremula` if present, or skipped cleanly when unavailable).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
