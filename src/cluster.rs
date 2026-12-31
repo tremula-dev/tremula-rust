@@ -73,6 +73,11 @@ fn is_repeatable(request: &Request) -> bool {
     request.op != "plugin.attach" || matches!(former, None | Some(Value::Null | Value::Bool(false)))
 }
 
+/// In a pipeline, these all go to the same node, because their order matters.
+fn is_about_plugins(request: &Request) -> bool {
+    request.op.starts_with("plugin.")
+}
+
 /// These are never repeated in a pipeline once they may have been carried out. Otherwise one that failed could undo
 /// another one behind it that didn't.
 fn changes_plugins(request: &Request) -> bool {
@@ -1076,9 +1081,13 @@ impl ClusterClient {
             let mut groups: HashMap<String, (NodeInfo, Vec<usize>)> = HashMap::new();
             let mut route_err: Option<TremulaError> = None;
 
+            let mut plugin_target: Option<NodeInfo> = None;
             for &idx in &remaining {
                 let slot = slots[idx];
-                let node = if written_slots.contains(&slot) {
+                let is_pinned = is_about_plugins(&identified[idx]);
+                let node = if let Some(node) = plugin_target.as_ref().filter(|_| is_pinned) {
+                    node.clone()
+                } else if written_slots.contains(&slot) && !is_pinned {
                     if let Some(existing) = slot_targets.get(&slot) {
                         existing.clone()
                     } else {
@@ -1102,6 +1111,9 @@ impl ClusterClient {
                         }
                     }
                 };
+                if is_pinned {
+                    plugin_target.get_or_insert_with(|| node.clone());
+                }
                 groups
                     .entry(node.id.clone())
                     .or_insert_with(|| (node, Vec::new()))
