@@ -698,6 +698,26 @@ impl ClientInner {
     }
 }
 
+/// Ids that nobody can answer yet. They are free again if the caller gives up before anything was written. After that
+/// they stay taken until the reply is there, however late, so that nobody else gets it.
+struct UnsentIds<'a> {
+    inner: &'a ClientInner,
+    ids: Vec<u16>,
+}
+
+impl Drop for UnsentIds<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut state = self.inner.state.lock().unwrap();
+        for id in &self.ids {
+            state.pending.remove(id);
+            state.subscriptions.remove(id);
+        }
+    }
+}
+
 /// The right to write. If a caller gives up in the middle of a frame, this closes the connection before anybody else
 /// gets it, because nothing valid can follow.
 struct WriteTurn<'a> {
@@ -707,7 +727,7 @@ struct WriteTurn<'a> {
 }
 
 impl WriteTurn<'_> {
-    async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    async fn write(&mut self, bytes: &[u8], unsent: &mut Vec<u16>) -> std::io::Result<()> {
         let mut written = 0;
         while written < bytes.len() {
             // If this is given up, it has written nothing.
@@ -716,6 +736,7 @@ impl WriteTurn<'_> {
                 return Err(std::io::ErrorKind::WriteZero.into());
             }
             written += count;
+            unsent.clear();
             self.unfinished = written < bytes.len();
         }
         self.writer.flush().await
@@ -912,19 +933,13 @@ impl Client {
             }
         };
 
-        if let Err(err) = self.write_all_flushed(&encoded).await {
-            self.inner.state.lock().unwrap().pending.remove(&id);
-            return Err(err);
-        }
+        self.write_all_flushed(&encoded, vec![id]).await?;
 
         let frame = match timeout {
             Some(dur) => match tokio::time::timeout(dur, rx).await {
                 Ok(Ok(frame)) => frame,
                 Ok(Err(_)) => return Err(self.inner.closed_error()),
-                Err(_) => {
-                    self.inner.state.lock().unwrap().pending.remove(&id);
-                    return Err(TremulaError::Timeout);
-                }
+                Err(_) => return Err(TremulaError::Timeout),
             },
             None => match rx.await {
                 Ok(frame) => frame,
@@ -958,7 +973,7 @@ impl Client {
             request.encode_cbor(),
         );
         let encoded = frame.encode()?;
-        self.write_all_flushed(&encoded).await
+        self.write_all_flushed(&encoded, Vec::new()).await
     }
 
     /// Sends multiple requests in pipelined coalesced writes and returns their results in order.
@@ -1015,7 +1030,8 @@ impl Client {
             }
         }
 
-        if let Err(err) = self.write_all_flushed(&buf).await {
+        let ids = waiters.iter().map(|(id, _)| *id).collect();
+        if let Err(err) = self.write_all_flushed(&buf, ids).await {
             // Everybody who waits is told by this.
             self.inner
                 .shut_down(format!("pipeline write interrupted: {err}"));
@@ -1043,7 +1059,11 @@ impl Client {
     }
 
     /// The only place that writes.
-    async fn write_all_flushed(&self, bytes: &[u8]) -> Result<()> {
+    async fn write_all_flushed(&self, bytes: &[u8], ids: Vec<u16>) -> Result<()> {
+        let mut unsent = UnsentIds {
+            inner: &self.inner,
+            ids,
+        };
         let mut turn = WriteTurn {
             writer: self.inner.writer.lock().await,
             inner: &self.inner,
@@ -1053,7 +1073,7 @@ impl Client {
         if self.is_closed() {
             return Err(self.inner.closed_error());
         }
-        let outcome = turn.write(bytes).await;
+        let outcome = turn.write(bytes, &mut unsent.ids).await;
         if let Err(err) = &outcome {
             self.inner.shut_down(format!("write failed: {err}"));
         }
@@ -1102,23 +1122,14 @@ impl Client {
             }
         };
 
-        if let Err(err) = self.write_all_flushed(&encoded).await {
-            let mut state = self.inner.state.lock().unwrap();
-            state.pending.remove(&id);
-            state.subscriptions.remove(&id);
-            return Err(err);
-        }
+        self.write_all_flushed(&encoded, vec![id]).await?;
 
         let reply_frame = match self.inner.request_timeout {
             Some(dur) => match tokio::time::timeout(dur, reply_rx).await {
                 Ok(Ok(f)) => f,
                 Ok(Err(_)) => return Err(self.inner.closed_error()),
-                Err(_) => {
-                    let mut state = self.inner.state.lock().unwrap();
-                    state.pending.remove(&id);
-                    state.subscriptions.remove(&id);
-                    return Err(TremulaError::Timeout);
-                }
+                // If the server has it nevertheless, it is ended with the first event.
+                Err(_) => return Err(TremulaError::Timeout),
             },
             None => match reply_rx.await {
                 Ok(f) => f,
@@ -1217,9 +1228,14 @@ async fn reader_loop<R: AsyncRead + Unpin>(mut reader: BufReader<R>, weak: Weak<
                     inner.shut_down(format!("server closed connection: {msg}"));
                     return;
                 }
-                let sender = inner.state.lock().unwrap().pending.remove(&frame.id);
-                if let Some(tx) = sender {
-                    let _ = tx.send(frame);
+                let mut state = inner.state.lock().unwrap();
+                if let Some(tx) = state.pending.remove(&frame.id) {
+                    if let Err(frame) = tx.send(frame) {
+                        if frame.frame_type == FrameType::Error {
+                            // There is no subscription after all, and nobody left to notice.
+                            state.subscriptions.remove(&frame.id);
+                        }
+                    }
                 }
             }
             FrameType::Push => {

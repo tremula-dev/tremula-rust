@@ -130,3 +130,91 @@ async fn an_ended_subscription_ends_no_other_one_with_its_id() {
     client.close();
     assert_eq!(server.await.unwrap(), 1);
 }
+
+/// Sends pings until the next id is the same as in the beginning.
+async fn use_all_ids(client: &Client) {
+    let pings = vec![Request::new("ping"); 13_107];
+    for _ in 0..5 {
+        for reply in client.pipeline(&pings).await.unwrap() {
+            assert_eq!(reply, "pong".into());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_late_reply_reaches_nobody_else() {
+    let (here, there) = tokio::io::duplex(1 << 20);
+    let client = Client::from_stream(here, None);
+    // Keeps the replies to `get` and `watch` back, and answers everything else.
+    tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(there);
+        let mut late = std::collections::HashMap::new();
+        while let Ok(frame) = Frame::read_async(&mut reader).await {
+            let request = Request::decode_cbor(&frame.payload).unwrap();
+            let is_late = matches!(request.op.as_str(), "get" | "watch");
+            let text = if is_late { "late" } else { "pong" };
+            let payload = encode_value(&text.into());
+            let reply = Frame::new(FrameType::Response, FrameFlags::NONE, frame.id, payload);
+            let bytes = reply.encode().unwrap();
+            if is_late {
+                late.insert(frame.id, bytes);
+                continue;
+            }
+            // If somebody has this id again, that is what they get.
+            if let Some(bytes) = late.remove(&frame.id) {
+                writer.write_all(&bytes).await.unwrap();
+            }
+            if request.op == "release" {
+                for (_, bytes) in late.drain() {
+                    writer.write_all(&bytes).await.unwrap();
+                }
+            }
+            writer.write_all(&bytes).await.unwrap();
+        }
+    });
+    let get = Request::new("get").with_path("a");
+    let short = Duration::from_millis(20);
+    let timed_out = client
+        .call_request_with_flags(&get, false, Some(short))
+        .await;
+    assert!(matches!(timed_out, Err(TremulaError::Timeout)));
+    assert!(tokio::time::timeout(short, client.get("a")).await.is_err());
+    assert!(tokio::time::timeout(short, client.watch("a"))
+        .await
+        .is_err());
+    let gets = [get.clone(), get];
+    assert!(tokio::time::timeout(short, client.pipeline(&gets))
+        .await
+        .is_err());
+
+    use_all_ids(&client).await;
+    client.call("release", None, None, None).await.unwrap();
+    use_all_ids(&client).await;
+}
+
+#[tokio::test]
+async fn ids_are_free_again_if_nothing_was_sent() {
+    let (here, mut there) = tokio::io::duplex(1024);
+    let client = Client::from_stream(here, None);
+    let large = {
+        let client = client.clone();
+        tokio::spawn(async move { client.set("a", "x".repeat(10_000)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // They wait for their turn, and so are never sent.
+    let short = Duration::from_millis(1);
+    let pings = vec![Request::new("ping"); 16_000];
+    for _ in 0..5 {
+        let given_up = tokio::time::timeout(short, client.pipeline(&pings)).await;
+        assert!(given_up.is_err());
+        assert!(tokio::time::timeout(short, client.watch("a"))
+            .await
+            .is_err());
+    }
+    let server = FakeServer::new(|_| Some("pong".into()));
+    let answering = server.clone();
+    tokio::spawn(async move { answering.serve(&mut there).await });
+    large.await.unwrap().unwrap_err();
+    assert_eq!(client.ping(None).await.unwrap(), "pong".into());
+    assert_eq!(server.take().len(), 2);
+}
