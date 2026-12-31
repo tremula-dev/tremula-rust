@@ -9,7 +9,7 @@ use std::time::Duration;
 use support::{topology, FakeServer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tremula::{cbor::encode_value, tremula_map, Client, ClusterClient, Frame};
-use tremula::{FrameFlags, FrameType, Value};
+use tremula::{FrameFlags, FrameType, Request, TremulaError, Value};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_that_is_given_up_holds_up_nobody() {
@@ -42,13 +42,44 @@ async fn a_refresh_that_is_given_up_holds_up_nobody() {
 }
 
 #[tokio::test]
-async fn a_frame_that_is_cut_off_closes_the_connection() {
-    // Nobody reads the other end, so that the large request gets stuck.
-    let (here, _there) = tokio::io::duplex(1024);
+async fn nothing_follows_a_frame_that_is_cut_off() {
+    // Nobody reads the other end at first, so that the large request gets stuck.
+    let (here, mut there) = tokio::io::duplex(1024);
     let client = Client::from_stream(here, None);
-    let large = client.set("a", "x".repeat(10_000));
-    let given_up = tokio::time::timeout(Duration::from_millis(50), large).await;
-    assert!(given_up.is_err());
+    let large = {
+        let client = client.clone();
+        tokio::spawn(async move { client.set("a", "x".repeat(10_000)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // All kinds of requests that wait for their turn behind it.
+    let ping = Request::new("SECOND");
+    let mut waiting = tokio::task::JoinSet::new();
+    for kind in 0..4 {
+        let (client, ping) = (client.clone(), ping.clone());
+        waiting.spawn(async move {
+            match kind {
+                0 => client.call_request(&ping).await.map(drop),
+                1 => client.pipeline(&[ping.clone(), ping]).await.map(drop),
+                2 => client.send_no_reply("SECOND", None, None, None).await,
+                _ => client.watch("SECOND").await.map(drop),
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    large.abort();
+
+    let mut arrived = Vec::new();
+    let read = there.read_to_end(&mut arrived);
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("must be closed")
+        .unwrap();
+    assert_eq!(arrived.len(), 1024);
+    assert!(!arrived.windows(6).any(|bytes| bytes == b"SECOND"));
+    while let Some(outcome) = waiting.join_next().await {
+        assert!(matches!(outcome.unwrap(), Err(TremulaError::Closed(_))));
+    }
     assert!(client.is_closed());
 }
 
@@ -70,7 +101,7 @@ async fn an_ended_subscription_ends_no_other_one_with_its_id() {
         let mut unsubscribed = 0;
         let mut first = true;
         while let Ok(frame) = Frame::read_async(&mut there).await {
-            let request = tremula::Request::decode_cbor(&frame.payload).unwrap();
+            let request = Request::decode_cbor(&frame.payload).unwrap();
             unsubscribed += usize::from(request.op == "unsubscribe");
             let mut frames = vec![(FrameType::Response, FrameFlags::NONE, Value::Bool(true))];
             if request.op == "watch" && std::mem::take(&mut first) {
@@ -88,7 +119,7 @@ async fn an_ended_subscription_ends_no_other_one_with_its_id() {
     assert!(ended.recv().await.is_some());
     assert!(ended.recv().await.is_none());
     // Goes through all ids until the next one is the same again.
-    let pings = vec![tremula::Request::new("ping"); 65_534 / 14];
+    let pings = vec![Request::new("ping"); 65_534 / 14];
     for _ in 0..14 {
         client.pipeline(&pings).await.unwrap();
     }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, MutexGuard};
 use tokio::task::JoinHandle;
 
 use crate::cbor::{decode_error, decode_value};
@@ -607,7 +607,10 @@ impl ClientInner {
         state.pending.clear();
         state.subscriptions.clear();
         drop(state);
-        // Without its writing half, the stream is closed even if somebody still has a clone of this client.
+        // Without its halves, the stream is closed even if somebody still has a clone of this client.
+        if let Some(reader) = self.reader_handle.lock().unwrap().take() {
+            reader.abort();
+        }
         // Whoever is writing at the moment does this instead.
         if let Ok(mut writer) = self.writer.try_lock() {
             *writer = Box::new(tokio::io::sink());
@@ -625,17 +628,38 @@ impl ClientInner {
     }
 }
 
-/// Closes the connection if a caller gives up in the middle of a frame, because nothing valid can follow that.
-struct WriteProgress<'a> {
+/// The right to write. If a caller gives up in the middle of a frame, this closes the connection before anybody else
+/// gets it, because nothing valid can follow.
+struct WriteTurn<'a> {
     inner: &'a ClientInner,
-    written: usize,
-    total: usize,
+    writer: MutexGuard<'a, Box<dyn AsyncWrite + Send + Unpin>>,
+    unfinished: bool,
 }
 
-impl Drop for WriteProgress<'_> {
+impl WriteTurn<'_> {
+    async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut written = 0;
+        while written < bytes.len() {
+            // If this is given up, it has written nothing.
+            let count = self.writer.write(&bytes[written..]).await?;
+            if count == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            written += count;
+            self.unfinished = written < bytes.len();
+        }
+        self.writer.flush().await
+    }
+}
+
+impl Drop for WriteTurn<'_> {
     fn drop(&mut self) {
-        if self.written > 0 && self.written < self.total {
+        // The lock is released after this.
+        if self.unfinished {
             self.inner.shut_down("a request was given up in the middle");
+        }
+        if self.inner.state.lock().unwrap().closed {
+            *self.writer = Box::new(tokio::io::sink());
         }
     }
 }
@@ -749,9 +773,6 @@ impl Client {
     /// Closes the client connection and wakes all pending callers.
     pub fn close(&self) {
         self.inner.shut_down("client closed");
-        if let Some(handle) = self.inner.reader_handle.lock().unwrap().take() {
-            handle.abort();
-        }
     }
 
     /// Returns true if the client connection has been closed.
@@ -975,29 +996,20 @@ impl Client {
         Ok(results)
     }
 
+    /// The only place that writes.
     async fn write_all_flushed(&self, bytes: &[u8]) -> Result<()> {
-        let mut writer = self.inner.writer.lock().await;
-        let mut progress = WriteProgress {
+        let mut turn = WriteTurn {
+            writer: self.inner.writer.lock().await,
             inner: &self.inner,
-            written: 0,
-            total: bytes.len(),
+            unfinished: false,
         };
-        let outcome = async {
-            while progress.written < progress.total {
-                let count = writer.write(&bytes[progress.written..]).await?;
-                if count == 0 {
-                    return Err(std::io::ErrorKind::WriteZero.into());
-                }
-                progress.written += count;
-            }
-            writer.flush().await
+        // Whoever had the lock before may have left half a frame.
+        if self.is_closed() {
+            return Err(self.inner.closed_error());
         }
-        .await;
+        let outcome = turn.write(bytes).await;
         if let Err(err) = &outcome {
             self.inner.shut_down(format!("write failed: {err}"));
-        }
-        if self.is_closed() {
-            *writer = Box::new(tokio::io::sink());
         }
         Ok(outcome?)
     }
