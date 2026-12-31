@@ -39,7 +39,7 @@ async fn clustered(
     });
     port.store(server.listen().await, Ordering::SeqCst);
     let seeds = vec![("127.0.0.1".to_owned(), port.load(Ordering::SeqCst))];
-    let config = ClusterConfig::new(seeds).with_write_timeout(Duration::from_secs(5));
+    let config = ClusterConfig::new(seeds).with_write_timeout(Duration::from_secs(1));
     let cluster = ClusterClient::connect_with_config(config).await.unwrap();
     server.take();
     (server, cluster)
@@ -535,4 +535,44 @@ async fn changing_plugins_may_take_longer_than_other_requests() {
     client.plugin_detach("a.*", "x").await.unwrap();
     let outcome = client.info().await;
     assert!(matches!(outcome, Err(TremulaError::Timeout)));
+}
+
+#[tokio::test]
+async fn plugins_are_changed_by_one_node_in_a_pipeline() {
+    let ports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut servers = Vec::new();
+    for _ in 0..3 {
+        let known = Arc::clone(&ports);
+        let server = FakeServer::new(move |request| match request.op.as_str() {
+            "cluster.topology" => Some(topology(&known.lock().unwrap())),
+            _ => Some(true.into()),
+        });
+        let port = server.listen().await;
+        ports.lock().unwrap().push(port);
+        servers.push(server);
+    }
+    let port = ports.lock().unwrap()[0];
+    let seeds = vec![("127.0.0.1".into(), port)];
+    let cluster = ClusterClient::connect(seeds).await.unwrap();
+    let mut used = BTreeSet::new();
+    for round in 0..20 {
+        let ops = ["plugin.put", "plugin.attach", "flush", "plugin.list"];
+        let mut requests: Vec<_> = ops.into_iter().map(Request::new).collect();
+        requests.insert(2, roll_back());
+        // This has another way to a node.
+        requests.retain(|request| request.op != "flush" || round % 2 == 0);
+        requests.push(Request::new("plugin.detach"));
+        requests.push(Request::new("plugin.prune"));
+        cluster.pipeline(&requests).await.unwrap();
+        requests.retain(|request| request.op != "flush");
+        for (index, server) in servers.iter().enumerate() {
+            let mut seen = server.take();
+            seen.retain(|request| request.op.starts_with("plugin."));
+            if !seen.is_empty() {
+                used.insert(index);
+                assert_eq!(seen, requests);
+            }
+        }
+    }
+    assert!(used.len() > 1, "any node will do");
 }

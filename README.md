@@ -187,7 +187,7 @@ client.plugin_attach("orders.*", "order", enforce).await?; // an error if there 
 client.plugin_roll_back("orders.*", "order", false).await?;
 ```
 
-`plugin_detach`, `plugin_list` and `plugin_prune` do the rest. Going back is never repeated automatically, because doing it twice would undo it: after an error that leaves the outcome open, look at `plugin_list`. The same is true of everything that changes plugins in a pipeline of a `ClusterClient`.
+`plugin_detach`, `plugin_list` and `plugin_prune` do the rest. Going back is never repeated automatically, because doing it twice would undo it: after an error that leaves the outcome open, look at `plugin_list`. The same is true of everything that changes plugins in a pipeline of a `ClusterClient`. All of these go to the same node, but the server may still work on several at a time, so wait for one change before the next.
 
 What the server refuses is a `TremulaError` with a `code()`, such as `DENIED`, `REFUSED` or `INVALIDDATA`.
 
