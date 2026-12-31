@@ -58,7 +58,12 @@ impl TremulaError {
 
     /// Returns true if the error is transient and eligible for cluster failover retry.
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Closed(_) | Self::Timeout) || self.is_try_again()
+        self.is_lost() || self.is_try_again()
+    }
+
+    /// Whether there was no reply.
+    pub(crate) fn is_lost(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Closed(_) | Self::Timeout)
     }
 }
 

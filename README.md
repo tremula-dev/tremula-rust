@@ -8,7 +8,8 @@ Official async Rust client SDK for [Tremula](https://github.com/stephenbelanger/
 - **Async multiplexed `Client`** — built on `tokio` with TCP (`TCP_NODELAY`), TLS (`rustls`), and Unix domain socket transports, out-of-order reply demultiplexing, coalesced `pipeline`, `NO_REPLY` fire-and-forget writes, prepared path handles (`"PH"`), and live push subscriptions (`watch`, `stream_follow`, `live_query`).
 - **Topology-aware `ClusterClient`** — automatic `cluster.topology` discovery and refresh, FNV-1a 64-bit slot routing with namespace shard-depth rules, 1,500 ms read-your-writes stickiness, per-slot idempotent `write_id` failover retries, and parallel multi-slot pipelining.
 - **First-class `serde` object mapping** — enabled by default via the `serde` feature (opt out with `default-features = false`), providing `to_value` / `from_value`, `Serialize` + `Deserialize` for `Value`, and typed `get_as`, `get_as_with_consistency`, `set_typed`, and `merge_typed` on both `Client` and `ClusterClient`.
-- **Full Tremula operation surface** — tree CRUD, filter queries, atomic guarded batches, fenced leases, lists, sets, sorted sets, streams + consumer groups, Bloom filters, HyperLogLog, time series + aggregation, bitmaps, and secondary indexes.
+- **Full Tremula operation surface** — tree CRUD, filter queries, atomic guarded batches, fenced leases, lists, sets, sorted sets, streams + consumer groups, Bloom filters, HyperLogLog, time series + aggregation, bitmaps, and secondary indexes, each with an optional consistency level (`get_with_consistency` etc.).
+- **Identities, gates, and plugins** — requests on behalf of users, methods of objects, and WebAssembly components that are attached while the cluster is in use.
 
 ## Installation
 
@@ -155,13 +156,48 @@ async fn main() -> tremula::Result<()> {
 
 You can also convert values directly in memory with `tremula::to_value` and `tremula::from_value`, and `Value` itself implements `serde::Serialize` and `serde::Deserialize`.
 
+## Users, Gates and Methods
+
+Gates decide on the server who may do what with an object (see `guides/GATES.md` of the server). A client on behalf of a user sends the identity of that user with everything it does, including pipelines, batches and subscriptions:
+
+```rust
+let ada = client.with_identity(tremula_map! { "user" => 17 })?;
+ada.get("orders.1").await?; // an error with the code DENIED if that isn't for them
+```
+
+The identity can be any `Value`, and only the gates know what it means. A request without one is from the application itself, so `with_identity(Value::Null)` is an error. `ClusterClient` has the same. The view uses the connections of its client, can't close them, and replaces an `identity` in the options of a single request.
+
+Objects with a class have methods, which run where the object is:
+
+```rust
+let total = client
+    .call_method("orders.1.add_item", Some(tremula_map! { "sku" => "KB-01" }), None)
+    .await?;
+```
+
+Attaching a gate, or another component, to objects on all nodes, while they are in use:
+
+```rust
+let order = client.plugin_put(std::fs::read("order.wasm")?).await?;
+let options = PluginAttachOptions::new().component(order);
+client.plugin_attach("orders.*", "order", options.report(true)).await?; // only counts what it would refuse
+client.gate_check(None, None).await?; // what it would refuse of what is there already
+let enforce = PluginAttachOptions::new().report(false);
+client.plugin_attach("orders.*", "order", enforce).await?; // an error if there is any of that
+client.plugin_roll_back("orders.*", "order", false).await?;
+```
+
+`plugin_detach`, `plugin_list` and `plugin_prune` do the rest. Going back is never repeated automatically, because doing it twice would undo it: after an error that leaves the outcome open, look at `plugin_list`. The same is true of everything that changes plugins in a pipeline of a `ClusterClient`.
+
+What the server refuses is a `TremulaError` with a `code()`, such as `DENIED`, `REFUSED` or `INVALIDDATA`.
+
 ## Running Tests
 
 ```bash
 cargo test
 ```
 
-Live integration tests automatically run against `TREMULA_BIN` (defaulting to `../tremula/bin/tremula` if present, or skipped cleanly when unavailable).
+Live integration tests automatically run against `TREMULA_BIN` (defaulting to `../tremula/bin/tremula` if present, or skipped cleanly when unavailable). Those for gates and plugins (`tests/gates.rs`) only run if `TREMULA_BIN` is set.
 
 ## License
 

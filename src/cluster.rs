@@ -7,12 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinSet;
 
-use crate::client::{
-    consistency_opts, BatchGuard, Client, ClientConfig, ExpireOptions, MergeOptions, SetOptions,
-    StreamAddOptions, TlsConfig, TsAddOptions,
-};
+use crate::client::{Client, ClientConfig, TlsConfig};
 use crate::error::{Result, TremulaError};
-use crate::frame::{Request, RequestPath};
+use crate::frame::Request;
+use crate::identified::{IdentifiedClusterClient, Identity};
 use crate::router::{ShardRouter, DEFAULT_SLOTS};
 use crate::value::{Map, Value};
 
@@ -64,7 +62,35 @@ pub fn is_write_op(op: &str) -> bool {
             | "ts.add"
             | "bit.set"
             | "bit.op"
+            | "call"
     )
+}
+
+/// Whether a request may be sent again although it may have been carried out. Going back to the former version of a
+/// plugin twice would lead to the version that somebody wanted to get rid of.
+fn is_repeatable(request: &Request) -> bool {
+    let former = request.opts.as_ref().and_then(|opts| opts.get("former"));
+    request.op != "plugin.attach" || matches!(former, None | Some(Value::Null | Value::Bool(false)))
+}
+
+/// These are never repeated in a pipeline once they may have been carried out. Otherwise one that failed could undo
+/// another one behind it that didn't.
+fn changes_plugins(request: &Request) -> bool {
+    matches!(
+        request.op.as_str(),
+        "plugin.attach" | "plugin.detach" | "plugin.prune"
+    )
+}
+
+fn first(values: Vec<Value>) -> Value {
+    values.into_iter().next().unwrap_or(Value::Null)
+}
+
+/// Why a node has no results for a group of requests.
+struct GroupError {
+    error: TremulaError,
+    /// False only if none of them can have arrived.
+    maybe_sent: bool,
 }
 
 /// Idempotency token `[session, number, oldest]` attached to cluster writes.
@@ -353,9 +379,17 @@ impl ClusterInner {
         )
     }
 
+    fn ensure_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TremulaError::Closed("cluster client closed".into()));
+        }
+        Ok(())
+    }
+
     async fn get_peer(&self, node: &NodeInfo) -> Result<Client> {
         {
             let peers = self.peers.lock().await;
+            self.ensure_open()?;
             if let Some(client) = peers.get(&node.id) {
                 if !client.is_closed() {
                     return Ok(client.clone());
@@ -381,6 +415,11 @@ impl ClusterInner {
         let client = Client::connect_with_config(cfg).await?;
 
         let mut peers = self.peers.lock().await;
+        // `close` takes what is in here once it has set this.
+        if let Err(err) = self.ensure_open() {
+            client.close();
+            return Err(err);
+        }
         if let Some(existing) = peers.get(&node.id) {
             if !existing.is_closed() {
                 client.close();
@@ -647,6 +686,12 @@ impl ClusterClient {
         Ok(client)
     }
 
+    /// This client on behalf of somebody who uses the application. See [`Client::with_identity`].
+    pub fn with_identity(&self, identity: impl Into<Value>) -> Result<IdentifiedClusterClient> {
+        let identity = Identity::new(identity.into())?;
+        Ok(IdentifiedClusterClient::new(self.clone(), identity))
+    }
+
     /// Returns the last observed cluster topology epoch.
     pub fn epoch(&self) -> i64 {
         self.inner.snapshot().epoch
@@ -676,6 +721,7 @@ impl ClusterClient {
 
     /// Actively refreshes cluster topology from known nodes and configured seeds using hedged requests.
     pub async fn refresh(&self) -> Result<()> {
+        self.inner.ensure_open()?;
         let snap = self.inner.snapshot();
         let now_ms = self.inner.now_ms();
         let mut good = Vec::new();
@@ -799,9 +845,38 @@ impl ClusterClient {
         self.watch_over(node, peer.call_request(request)).await
     }
 
-    async fn send_pipeline_to(&self, node: &NodeInfo, requests: &[Request]) -> Result<Vec<Value>> {
-        let peer = self.peer(node).await?;
-        self.watch_over(node, peer.pipeline(requests)).await
+    /// Returns the outcome of each request.
+    async fn send_group_to(
+        &self,
+        node: &NodeInfo,
+        requests: &[Request],
+    ) -> std::result::Result<Vec<Result<Value>>, GroupError> {
+        let fail = |maybe_sent| move |error| GroupError { error, maybe_sent };
+        let peer = self.peer(node).await.map_err(fail(false))?;
+        let mut unsent = None;
+        let group = async {
+            let results = match peer.pipeline_each(requests).await {
+                Ok(results) => results,
+                Err(err) => {
+                    unsent = Some(err);
+                    return Err(TremulaError::Closed("not sent".into()));
+                }
+            };
+            Ok(results)
+        };
+        let outcome = self.watch_over(node, group).await;
+        if let Some(err) = unsent {
+            return Err(fail(false)(err));
+        }
+        let results = outcome.map_err(fail(true))?;
+        if results
+            .iter()
+            .any(|r| r.as_ref().is_err_and(TremulaError::is_lost))
+        {
+            self.inner.record_failure(&node.id);
+            self.inner.evict_peer(&node.id).await;
+        }
+        Ok(results)
     }
 
     async fn peer(&self, node: &NodeInfo) -> Result<Client> {
@@ -832,16 +907,14 @@ impl ClusterClient {
             tokio::select! {
                 biased;
                 res = &mut request => {
-                    if let Err(TremulaError::Io(_) | TremulaError::Closed(_) | TremulaError::Timeout) = res {
+                    if res.as_ref().is_err_and(TremulaError::is_lost) {
                         self.inner.record_failure(&node.id);
                         self.inner.evict_peer(&node.id).await;
                     }
                     return res;
                 }
                 _ = look => {
-                    if self.inner.closed.load(Ordering::Acquire) {
-                        return Err(TremulaError::Closed("cluster client closed".into()));
-                    }
+                    self.inner.ensure_open()?;
                     if !self.inner.snapshot().nodes.contains_key(&node.id) {
                         self.inner.record_failure(&node.id);
                         self.inner.evict_peer(&node.id).await;
@@ -854,23 +927,6 @@ impl ClusterClient {
                 }
             }
         }
-    }
-
-    /// Executes a command routed to the appropriate cluster node.
-    pub async fn call(
-        &self,
-        op: &str,
-        path: Option<&str>,
-        value: Option<Value>,
-        opts: Option<Map>,
-    ) -> Result<Value> {
-        let req = Request {
-            op: op.to_owned(),
-            path: path.map(|p| RequestPath::Text(p.to_owned())),
-            value: value.filter(|v| !v.is_null()),
-            opts: opts.filter(|m| !m.is_empty()),
-        };
-        self.call_request(&req).await
     }
 
     /// Executes a [`Request`] with automatic slot routing, read-your-writes stickiness,
@@ -886,7 +942,21 @@ impl ClusterClient {
             let snap = self.inner.snapshot();
             let slot = slot_of(request, &snap.router);
             let node = self.inner.target_node(&snap, request, slot, false)?;
-            match self.send_request_to(&node, request).await {
+            let outcome = if is_repeatable(request) {
+                self.send_request_to(&node, request).await
+            } else {
+                match self
+                    .send_group_to(&node, std::slice::from_ref(request))
+                    .await
+                {
+                    Ok(results) => {
+                        return results.into_iter().collect::<Result<Vec<_>>>().map(first)
+                    }
+                    Err(failure) if failure.maybe_sent => return Err(failure.error),
+                    Err(failure) => Err(failure.error),
+                }
+            };
+            match outcome {
                 Ok(val) => return Ok(val),
                 Err(err) => {
                     if !err.is_transient()
@@ -980,6 +1050,8 @@ impl ClusterClient {
         }
 
         let mut results = vec![Value::Null; requests.len()];
+        // Raised once the other requests are done.
+        let mut plugin_err: Option<TremulaError> = None;
         let mut remaining: Vec<usize> = (0..requests.len()).collect();
         let deadline = self.inner.write_timeout.map(|dur| Instant::now() + dur);
         let mut attempts = 0usize;
@@ -1041,63 +1113,76 @@ impl ClusterClient {
                 break Err(err);
             }
 
-            let mut failed_indices = Vec::new();
-            let mut temporary_err: Option<TremulaError> = None;
-            let mut fatal_err: Option<TremulaError> = None;
-
-            if groups.len() == 1 {
-                let (_, (node, group_indices)) = groups.into_iter().next().unwrap();
+            let mut join_set = JoinSet::new();
+            let mut outcomes = Vec::with_capacity(groups.len());
+            let single = groups.len() == 1;
+            for (_, (node, group_indices)) in groups {
                 let batch: Vec<Request> = group_indices
                     .iter()
                     .map(|&i| identified[i].clone())
                     .collect();
-                match self.send_pipeline_to(&node, &batch).await {
-                    Ok(vals) => {
-                        for (&orig_idx, val) in group_indices.iter().zip(vals) {
-                            results[orig_idx] = val;
-                        }
-                    }
-                    Err(err) if err.is_transient() => {
-                        temporary_err = Some(err);
-                        failed_indices.extend(group_indices);
-                    }
-                    Err(err) => {
-                        fatal_err = Some(err);
-                    }
-                }
-            } else {
-                let mut join_set = JoinSet::new();
-                for (_, (node, group_indices)) in groups {
-                    let batch: Vec<Request> = group_indices
-                        .iter()
-                        .map(|&i| identified[i].clone())
-                        .collect();
+                if single {
+                    let outcome = self.send_group_to(&node, &batch).await;
+                    outcomes.push((group_indices, outcome));
+                } else {
                     let cluster = self.clone();
                     join_set.spawn(async move {
-                        let res = cluster.send_pipeline_to(&node, &batch).await;
-                        (group_indices, res)
+                        (group_indices, cluster.send_group_to(&node, &batch).await)
                     });
                 }
-                while let Some(joined) = join_set.join_next().await {
-                    match joined {
-                        Ok((group_indices, Ok(vals))) => {
-                            for (&orig_idx, val) in group_indices.iter().zip(vals) {
-                                results[orig_idx] = val;
-                            }
-                        }
-                        Ok((group_indices, Err(err))) if err.is_transient() => {
-                            temporary_err = Some(err);
+            }
+
+            let mut failed_indices = Vec::new();
+            let mut temporary_err: Option<TremulaError> = None;
+            let mut fatal_err: Option<TremulaError> = None;
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(outcome) => outcomes.push(outcome),
+                    Err(join_err) => {
+                        fatal_err = Some(TremulaError::Protocol(format!(
+                            "pipeline task failed: {join_err}"
+                        )));
+                    }
+                }
+            }
+            for (group_indices, outcome) in outcomes {
+                let group = match outcome {
+                    Ok(group) => group,
+                    Err(GroupError { error, maybe_sent }) => {
+                        let stuck = maybe_sent
+                            && group_indices
+                                .iter()
+                                .any(|&i| changes_plugins(&identified[i]));
+                        if error.is_transient() && !stuck {
+                            temporary_err = Some(error);
                             failed_indices.extend(group_indices);
+                        } else {
+                            fatal_err = Some(error);
                         }
-                        Ok((_, Err(err))) => {
-                            fatal_err = Some(err);
+                        continue;
+                    }
+                };
+                // Each error is judged by itself. If one is temporary, the whole group is repeated, because that keeps
+                // the order, except for changes of plugins: whatever their answer is, it stays.
+                let mut repeat = false;
+                for (&index, result) in group_indices.iter().zip(group) {
+                    match result {
+                        Ok(value) => results[index] = value,
+                        Err(err) if changes_plugins(&identified[index]) => {
+                            plugin_err.get_or_insert(err);
                         }
-                        Err(join_err) => {
-                            fatal_err = Some(TremulaError::Protocol(format!(
-                                "pipeline task failed: {join_err}"
-                            )));
+                        Err(err) if err.is_transient() => {
+                            repeat = true;
+                            temporary_err = Some(err);
+                        }
+                        Err(err) => {
+                            fatal_err.get_or_insert(err);
                         }
                     }
+                }
+                if repeat {
+                    let again = |i: &usize| !changes_plugins(&identified[*i]);
+                    failed_indices.extend(group_indices.into_iter().filter(again));
                 }
             }
 
@@ -1129,899 +1214,19 @@ impl ClusterClient {
         };
 
         drop(guards);
-        outcome?;
-        Ok(results)
-    }
-
-    // --- Connection & Server Admin ---
-
-    pub async fn ping(&self, msg: Option<&str>) -> Result<Value> {
-        self.call("ping", None, msg.map(Value::from), None).await
-    }
-
-    pub async fn info(&self) -> Result<Map> {
-        self.call("info", None, None, None).await?.into_map()
-    }
-
-    pub async fn metrics(&self) -> Result<Map> {
-        self.call("metrics", None, None, None).await?.into_map()
-    }
-
-    pub async fn dbsize(&self) -> Result<i64> {
-        self.call("dbsize", None, None, None).await?.into_i64()
-    }
-
-    pub async fn flush(&self) -> Result<bool> {
-        self.call("flush", None, None, None).await?.into_bool()
-    }
-
-    pub async fn save(&self, all: bool) -> Result<i64> {
-        let opts = if all {
-            let mut m = Map::new();
-            m.insert("all".into(), Value::Bool(true));
-            Some(m)
-        } else {
-            None
-        };
-        self.call("save", None, None, opts).await?.into_i64()
-    }
-
-    pub async fn memory_usage(&self, path: &str) -> Result<Option<i64>> {
-        match self.call("memory.usage", Some(path), None, None).await? {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_i64()?)),
+        match plugin_err {
+            Some(err) => Err(err),
+            None => outcome.map(|()| results),
         }
     }
 
-    pub async fn memory_stats(&self) -> Result<Map> {
-        self.call("memory.stats", None, None, None)
-            .await?
-            .into_map()
+    /// Asks a node about itself.
+    pub async fn hello(&self) -> Result<Map> {
+        self.send(Request::new("hello")).await?.into_map()
     }
 
-    pub async fn memory_top(&self, limit: i64) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("limit".into(), Value::Int(limit));
-        self.call("memory.top", None, None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn shard_set_depth(&self, prefix: &str, depth: usize) -> Result<bool> {
-        self.call(
-            "shard.set_depth",
-            Some(prefix),
-            Some(Value::Int(depth as i64)),
-            None,
-        )
-        .await?
-        .into_bool()
-    }
-
-    pub async fn shard_del_depth(&self, prefix: &str) -> Result<bool> {
-        self.call("shard.del_depth", Some(prefix), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn shard_rules(&self) -> Result<Map> {
-        self.call("shard.rules", None, None, None).await?.into_map()
-    }
-
-    pub async fn shard_route(&self, path: &str) -> Result<Map> {
-        self.call("shard.route", Some(path), None, None)
-            .await?
-            .into_map()
-    }
-
-    pub async fn shard_stats(&self) -> Result<Vec<Value>> {
-        self.call("shard.stats", None, None, None)
-            .await?
-            .into_array()
-    }
-
-    pub async fn cluster_topology(&self) -> Result<Map> {
-        self.call("cluster.topology", None, None, None)
-            .await?
-            .into_map()
-    }
-
-    pub async fn cluster_drain(&self, node: Option<&str>) -> Result<Map> {
-        self.call("cluster.drain", None, node.map(Value::from), None)
-            .await?
-            .into_map()
-    }
-
-    pub async fn cluster_upgrade(&self) -> Result<Map> {
-        self.call("cluster.upgrade", None, None, None)
-            .await?
-            .into_map()
-    }
-
-    // --- Tree Operations ---
-
-    pub async fn get(&self, path: &str) -> Result<Value> {
-        self.get_with_consistency(path, None).await
-    }
-
-    pub async fn get_with_consistency(
-        &self,
-        path: &str,
-        consistency: Option<&str>,
-    ) -> Result<Value> {
-        self.call("get", Some(path), None, consistency_opts(consistency))
-            .await
-    }
-
-    pub async fn get_meta(&self, path: &str) -> Result<Option<Map>> {
-        self.get_meta_with_consistency(path, None).await
-    }
-
-    pub async fn get_meta_with_consistency(
-        &self,
-        path: &str,
-        consistency: Option<&str>,
-    ) -> Result<Option<Map>> {
-        match self
-            .call("get_meta", Some(path), None, consistency_opts(consistency))
-            .await?
-        {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_map()?)),
-        }
-    }
-
-    pub async fn set(&self, path: &str, value: impl Into<Value>) -> Result<bool> {
-        self.set_with_options(path, value, SetOptions::default())
-            .await
-    }
-
-    pub async fn set_with_options(
-        &self,
-        path: &str,
-        value: impl Into<Value>,
-        opts: SetOptions,
-    ) -> Result<bool> {
-        self.call("set", Some(path), Some(value.into()), opts.into_map())
-            .await?
-            .into_bool()
-    }
-
-    pub async fn merge(&self, path: &str, value: impl Into<Value>) -> Result<bool> {
-        self.merge_with_options(path, value, MergeOptions::default())
-            .await
-    }
-
-    pub async fn merge_with_options(
-        &self,
-        path: &str,
-        value: impl Into<Value>,
-        opts: MergeOptions,
-    ) -> Result<bool> {
-        self.call("merge", Some(path), Some(value.into()), opts.into_map())
-            .await?
-            .into_bool()
-    }
-
-    pub async fn del(&self, path: &str) -> Result<i64> {
-        self.del_with_consistency(path, None).await
-    }
-
-    pub async fn del_with_consistency(&self, path: &str, consistency: Option<&str>) -> Result<i64> {
-        self.call("del", Some(path), None, consistency_opts(consistency))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn exists(&self, path: &str) -> Result<bool> {
-        self.exists_with_consistency(path, None).await
-    }
-
-    pub async fn exists_with_consistency(
-        &self,
-        path: &str,
-        consistency: Option<&str>,
-    ) -> Result<bool> {
-        self.call("exists", Some(path), None, consistency_opts(consistency))
-            .await?
-            .into_bool()
-    }
-
-    pub async fn node_type(&self, path: &str) -> Result<String> {
-        self.call("type", Some(path), None, None)
-            .await?
-            .into_string()
-    }
-
-    pub async fn children(&self, path: Option<&str>) -> Result<Vec<String>> {
-        let items = self
-            .call("children", path, None, None)
-            .await?
-            .into_array()?;
-        items.into_iter().map(Value::into_string).collect()
-    }
-
-    pub async fn incr(&self, path: &str, delta: i64) -> Result<i64> {
-        self.incr_with_consistency(path, delta, None).await
-    }
-
-    pub async fn incr_with_consistency(
-        &self,
-        path: &str,
-        delta: i64,
-        consistency: Option<&str>,
-    ) -> Result<i64> {
-        let value = if delta == 1 {
-            None
-        } else {
-            Some(Value::Int(delta))
-        };
-        self.call("incr", Some(path), value, consistency_opts(consistency))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn decr(&self, path: &str, delta: i64) -> Result<i64> {
-        self.decr_with_consistency(path, delta, None).await
-    }
-
-    pub async fn decr_with_consistency(
-        &self,
-        path: &str,
-        delta: i64,
-        consistency: Option<&str>,
-    ) -> Result<i64> {
-        let value = if delta == 1 {
-            None
-        } else {
-            Some(Value::Int(delta))
-        };
-        self.call("decr", Some(path), value, consistency_opts(consistency))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn incr_float(&self, path: &str, delta: f64) -> Result<f64> {
-        self.call("incr_float", Some(path), Some(Value::Float(delta)), None)
-            .await?
-            .into_f64()
-    }
-
-    pub async fn toggle(&self, path: &str) -> Result<bool> {
-        self.call("toggle", Some(path), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn expire(&self, path: &str, opts: ExpireOptions) -> Result<bool> {
-        self.call("expire", Some(path), None, opts.into_map())
-            .await?
-            .into_bool()
-    }
-
-    pub async fn persist(&self, path: &str) -> Result<bool> {
-        self.call("persist", Some(path), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn touch(&self, path: &str) -> Result<bool> {
-        self.call("touch", Some(path), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn pttl(&self, path: &str) -> Result<i64> {
-        self.call("pttl", Some(path), None, None).await?.into_i64()
-    }
-
-    pub async fn ttl(&self, path: &str) -> Result<i64> {
-        let ms = self.pttl(path).await?;
-        Ok(if ms < 0 { ms } else { (ms + 500) / 1000 })
-    }
-
-    pub async fn batch(
-        &self,
-        ops: &[Request],
-        guards: &[BatchGuard],
-        path: Option<&str>,
-        consistency: Option<&str>,
-    ) -> Result<Map> {
-        let mut opts = consistency_opts(consistency).unwrap_or_default();
-        if !guards.is_empty() {
-            opts.insert(
-                "guards".into(),
-                Value::Array(guards.iter().map(BatchGuard::to_value).collect()),
-            );
-        }
-        let op_values: Vec<Value> = ops.iter().map(Request::to_value).collect();
-        self.call(
-            "batch",
-            path,
-            Some(Value::Array(op_values)),
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_map()
-    }
-
-    // --- Leases ---
-
-    pub async fn lease_acquire(&self, path: &str, ttl_ms: i64, owner: &str) -> Result<Map> {
-        let mut opts = Map::new();
-        opts.insert("ttl_ms".into(), Value::Int(ttl_ms));
-        self.call(
-            "lease.acquire",
-            Some(path),
-            Some(Value::String(owner.to_owned())),
-            Some(opts),
-        )
-        .await?
-        .into_map()
-    }
-
-    pub async fn lease_renew(&self, path: &str, fence: i64, ttl_ms: i64) -> Result<Map> {
-        let mut opts = Map::new();
-        opts.insert("ttl_ms".into(), Value::Int(ttl_ms));
-        self.call(
-            "lease.renew",
-            Some(path),
-            Some(Value::Int(fence)),
-            Some(opts),
-        )
-        .await?
-        .into_map()
-    }
-
-    pub async fn lease_release(&self, path: &str, fence: i64) -> Result<bool> {
-        self.call("lease.release", Some(path), Some(Value::Int(fence)), None)
-            .await?
-            .into_bool()
-    }
-
-    // --- Lists ---
-
-    pub async fn list_push(&self, path: &str, values: Vec<Value>, left: bool) -> Result<i64> {
-        let opts = if left {
-            let mut m = Map::new();
-            m.insert("left".into(), Value::Bool(true));
-            Some(m)
-        } else {
-            None
-        };
-        self.call("list.push", Some(path), Some(Value::Array(values)), opts)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn list_pop(&self, path: &str, left: bool) -> Result<Value> {
-        let opts = if left {
-            let mut m = Map::new();
-            m.insert("left".into(), Value::Bool(true));
-            Some(m)
-        } else {
-            None
-        };
-        self.call("list.pop", Some(path), None, opts).await
-    }
-
-    pub async fn list_range(&self, path: &str, start: i64, stop: i64) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("start".into(), Value::Int(start));
-        opts.insert("stop".into(), Value::Int(stop));
-        self.call("list.range", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn list_len(&self, path: &str) -> Result<i64> {
-        self.call("list.len", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    // --- Sets ---
-
-    pub async fn set_add(&self, path: &str, members: Vec<Value>) -> Result<i64> {
-        self.call("set.add", Some(path), Some(Value::Array(members)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn set_rem(&self, path: &str, members: Vec<Value>) -> Result<i64> {
-        self.call("set.rem", Some(path), Some(Value::Array(members)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn set_members(&self, path: &str) -> Result<Vec<Value>> {
-        self.call("set.members", Some(path), None, None)
-            .await?
-            .into_set()
-    }
-
-    pub async fn set_is_member(&self, path: &str, member: impl Into<Value>) -> Result<bool> {
-        self.call("set.is_member", Some(path), Some(member.into()), None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn set_card(&self, path: &str) -> Result<i64> {
-        self.call("set.card", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    // --- Sorted Sets ---
-
-    pub async fn zset_add(&self, path: &str, entries: Vec<(Value, f64)>) -> Result<i64> {
-        let pairs: Vec<Value> = entries
-            .into_iter()
-            .map(|(m, s)| Value::Array(vec![m, Value::Float(s)]))
-            .collect();
-        self.call("zset.add", Some(path), Some(Value::Array(pairs)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn zset_rem(&self, path: &str, members: Vec<Value>) -> Result<i64> {
-        self.call("zset.rem", Some(path), Some(Value::Array(members)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn zset_score(&self, path: &str, member: impl Into<Value>) -> Result<Option<f64>> {
-        match self
-            .call("zset.score", Some(path), Some(member.into()), None)
-            .await?
-        {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_f64()?)),
-        }
-    }
-
-    pub async fn zset_rank(
-        &self,
-        path: &str,
-        member: impl Into<Value>,
-        reverse: bool,
-    ) -> Result<Option<i64>> {
-        let mut opts = Map::new();
-        opts.insert("reverse".into(), Value::Bool(reverse));
-        match self
-            .call("zset.rank", Some(path), Some(member.into()), Some(opts))
-            .await?
-        {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_i64()?)),
-        }
-    }
-
-    pub async fn zset_range(
-        &self,
-        path: &str,
-        start: i64,
-        stop: i64,
-        reverse: bool,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("start".into(), Value::Int(start));
-        opts.insert("stop".into(), Value::Int(stop));
-        opts.insert("reverse".into(), Value::Bool(reverse));
-        self.call("zset.range", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn zset_range_by_score(
-        &self,
-        path: &str,
-        min: Option<f64>,
-        max: Option<f64>,
-        limit: Option<i64>,
-        reverse: bool,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        if let Some(v) = min {
-            opts.insert("min".into(), Value::Float(v));
-        }
-        if let Some(v) = max {
-            opts.insert("max".into(), Value::Float(v));
-        }
-        if let Some(v) = limit {
-            opts.insert("limit".into(), Value::Int(v));
-        }
-        opts.insert("reverse".into(), Value::Bool(reverse));
-        self.call("zset.range_by_score", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn zset_incr(&self, path: &str, member: impl Into<Value>, delta: f64) -> Result<f64> {
-        let mut opts = Map::new();
-        opts.insert("delta".into(), Value::Float(delta));
-        self.call("zset.incr", Some(path), Some(member.into()), Some(opts))
-            .await?
-            .into_f64()
-    }
-
-    pub async fn zset_card(&self, path: &str) -> Result<i64> {
-        self.call("zset.card", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn zset_pop_min(&self, path: &str, count: Option<i64>) -> Result<Vec<Value>> {
-        let opts = count.map(|c| {
-            let mut m = Map::new();
-            m.insert("count".into(), Value::Int(c));
-            m
-        });
-        self.call("zset.pop_min", Some(path), None, opts)
-            .await?
-            .into_array()
-    }
-
-    pub async fn zset_pop_max(&self, path: &str, count: Option<i64>) -> Result<Vec<Value>> {
-        let opts = count.map(|c| {
-            let mut m = Map::new();
-            m.insert("count".into(), Value::Int(c));
-            m
-        });
-        self.call("zset.pop_max", Some(path), None, opts)
-            .await?
-            .into_array()
-    }
-
-    // --- Streams ---
-
-    pub async fn stream_add(
-        &self,
-        path: &str,
-        payload: Option<Value>,
-        opts: StreamAddOptions,
-    ) -> Result<String> {
-        self.call("stream.add", Some(path), payload, opts.into_map())
-            .await?
-            .into_string()
-    }
-
-    pub async fn stream_range(
-        &self,
-        path: &str,
-        start: &str,
-        end: &str,
-        count: Option<i64>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("start".into(), Value::String(start.to_owned()));
-        opts.insert("end".into(), Value::String(end.to_owned()));
-        if let Some(c) = count {
-            opts.insert("count".into(), Value::Int(c));
-        }
-        self.call("stream.range", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn stream_len(&self, path: &str) -> Result<i64> {
-        self.call("stream.len", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn stream_trim(
-        &self,
-        path: &str,
-        max_len: Option<i64>,
-        max_age_ms: Option<i64>,
-    ) -> Result<i64> {
-        let mut opts = Map::new();
-        if let Some(v) = max_len {
-            opts.insert("max_len".into(), Value::Int(v));
-        }
-        if let Some(v) = max_age_ms {
-            opts.insert("max_age_ms".into(), Value::Int(v));
-        }
-        self.call(
-            "stream.trim",
-            Some(path),
-            None,
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn stream_group_create(
-        &self,
-        path: &str,
-        group: &str,
-        start: &str,
-        mkstream: bool,
-    ) -> Result<bool> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        opts.insert("start".into(), Value::String(start.to_owned()));
-        if !mkstream {
-            opts.insert("mkstream".into(), Value::Bool(false));
-        }
-        self.call("stream.group.create", Some(path), None, Some(opts))
-            .await?
-            .into_bool()
-    }
-
-    pub async fn stream_group_read(
-        &self,
-        path: &str,
-        group: &str,
-        consumer: &str,
-        count: i64,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        opts.insert("consumer".into(), Value::String(consumer.to_owned()));
-        opts.insert("count".into(), Value::Int(count));
-        self.call("stream.group.read", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn stream_group_ack(&self, path: &str, group: &str, ids: &[&str]) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        let arr: Vec<Value> = ids.iter().map(|s| Value::String((*s).to_owned())).collect();
-        self.call(
-            "stream.group.ack",
-            Some(path),
-            Some(Value::Array(arr)),
-            Some(opts),
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn stream_group_pending(
-        &self,
-        path: &str,
-        group: &str,
-        consumer: Option<&str>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        if let Some(c) = consumer {
-            opts.insert("consumer".into(), Value::String(c.to_owned()));
-        }
-        self.call("stream.group.pending", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    // --- Bloom, HLL, Time Series, Bitmaps ---
-
-    pub async fn bloom_add(
-        &self,
-        path: &str,
-        items: Vec<Value>,
-        capacity: Option<i64>,
-        error_rate: Option<f64>,
-    ) -> Result<i64> {
-        let mut opts = Map::new();
-        if let Some(c) = capacity {
-            opts.insert("capacity".into(), Value::Int(c));
-        }
-        if let Some(e) = error_rate {
-            opts.insert("error_rate".into(), Value::Float(e));
-        }
-        self.call(
-            "bloom.add",
-            Some(path),
-            Some(Value::Array(items)),
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn bloom_exists(&self, path: &str, item: impl Into<Value>) -> Result<bool> {
-        self.call("bloom.exists", Some(path), Some(item.into()), None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn bloom_info(&self, path: &str) -> Result<Option<Map>> {
-        match self.call("bloom.info", Some(path), None, None).await? {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_map()?)),
-        }
-    }
-
-    pub async fn hll_add(&self, path: &str, items: Vec<Value>) -> Result<bool> {
-        self.call("hll.add", Some(path), Some(Value::Array(items)), None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn hll_count(&self, path: &str) -> Result<i64> {
-        self.call("hll.count", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn hll_merge(&self, path: &str, sources: &[&str]) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert(
-            "sources".into(),
-            Value::Array(
-                sources
-                    .iter()
-                    .map(|s| Value::String((*s).to_owned()))
-                    .collect(),
-            ),
-        );
-        self.call("hll.merge", Some(path), None, Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn ts_add(&self, path: &str, value: f64, opts: TsAddOptions) -> Result<Vec<Value>> {
-        self.call(
-            "ts.add",
-            Some(path),
-            Some(Value::Float(value)),
-            opts.into_map(),
-        )
-        .await?
-        .into_array()
-    }
-
-    pub async fn ts_range(
-        &self,
-        path: &str,
-        from_ms: Option<i64>,
-        to_ms: Option<i64>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        if let Some(v) = from_ms {
-            opts.insert("from_ms".into(), Value::Int(v));
-        }
-        if let Some(v) = to_ms {
-            opts.insert("to_ms".into(), Value::Int(v));
-        }
-        self.call(
-            "ts.range",
-            Some(path),
-            None,
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_array()
-    }
-
-    pub async fn ts_latest(&self, path: &str) -> Result<Option<Vec<Value>>> {
-        match self.call("ts.latest", Some(path), None, None).await? {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_array()?)),
-        }
-    }
-
-    pub async fn ts_aggregate(
-        &self,
-        path: &str,
-        agg: &str,
-        bucket_ms: i64,
-        from_ms: Option<i64>,
-        to_ms: Option<i64>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("agg".into(), Value::String(agg.to_owned()));
-        opts.insert("bucket_ms".into(), Value::Int(bucket_ms));
-        if let Some(v) = from_ms {
-            opts.insert("from_ms".into(), Value::Int(v));
-        }
-        if let Some(v) = to_ms {
-            opts.insert("to_ms".into(), Value::Int(v));
-        }
-        self.call("ts.aggregate", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn ts_len(&self, path: &str) -> Result<i64> {
-        self.call("ts.len", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn bit_get(&self, path: &str, offset: i64) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("offset".into(), Value::Int(offset));
-        self.call("bit.get", Some(path), None, Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn bit_set(&self, path: &str, offset: i64, value: i64) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("offset".into(), Value::Int(offset));
-        self.call("bit.set", Some(path), Some(Value::Int(value)), Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn bit_count(&self, path: &str, start: Option<i64>, end: Option<i64>) -> Result<i64> {
-        let mut opts = Map::new();
-        if let Some(v) = start {
-            opts.insert("start".into(), Value::Int(v));
-        }
-        if let Some(v) = end {
-            opts.insert("end".into(), Value::Int(v));
-        }
-        self.call(
-            "bit.count",
-            Some(path),
-            None,
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn bit_op(&self, path: &str, op: &str, sources: &[&str]) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("op".into(), Value::String(op.to_owned()));
-        opts.insert(
-            "sources".into(),
-            Value::Array(
-                sources
-                    .iter()
-                    .map(|s| Value::String((*s).to_owned()))
-                    .collect(),
-            ),
-        );
-        self.call("bit.op", Some(path), None, Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    // --- Secondary Indexes ---
-
-    pub async fn index_create(&self, name: &str, prefix: &str, field: &str) -> Result<Map> {
-        let mut opts = Map::new();
-        opts.insert("name".into(), Value::String(name.to_owned()));
-        opts.insert("field".into(), Value::String(field.to_owned()));
-        self.call("index.create", Some(prefix), None, Some(opts))
-            .await?
-            .into_map()
-    }
-
-    pub async fn index_drop(&self, name: &str) -> Result<bool> {
-        let mut opts = Map::new();
-        opts.insert("name".into(), Value::String(name.to_owned()));
-        self.call("index.drop", None, None, Some(opts))
-            .await?
-            .into_bool()
-    }
-
-    pub async fn index_list(&self) -> Result<Vec<Value>> {
-        self.call("index.list", None, None, None)
-            .await?
-            .into_array()
-    }
-
-    pub async fn index_query(
-        &self,
-        name: &str,
-        value: impl Into<Value>,
-        include_values: bool,
-    ) -> Result<Value> {
-        let mut opts = Map::new();
-        opts.insert("name".into(), Value::String(name.to_owned()));
-        if include_values {
-            opts.insert("include_values".into(), Value::Bool(true));
-        }
-        self.call("index.query", None, Some(value.into()), Some(opts))
-            .await
+    pub(crate) async fn send(&self, request: Request) -> Result<Value> {
+        self.call_request(&request).await
     }
 }
 
@@ -2039,6 +1244,7 @@ impl Drop for WriteIdGuard {
 async fn fetch_topology_from(inner: &ClusterInner, node: NodeInfo) -> Result<Map> {
     let is_seed = node.id.starts_with("seed:");
     let client = if is_seed {
+        inner.ensure_open()?;
         let mut cfg = ClientConfig::new(node.host.clone(), node.port);
         cfg.token = inner.token.clone();
         cfg.tls = inner.tls.clone();
