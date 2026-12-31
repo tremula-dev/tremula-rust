@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 authors = ["Stephen Belanger"]
 description = "Official async Rust client SDK for Tremula"
-repository = "https://github.com/stephenbelanger/tremula-rust"
+repository = "https://github.com/tremula-dev/tremula-rust"
 keywords = ["tremula", "database", "cbor", "async", "tokio"]
 categories = ["database", "network-programming", "asynchronous"]
 
