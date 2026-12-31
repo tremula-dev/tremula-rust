@@ -9,7 +9,7 @@ use tremula::{
     Request, SetOptions, StreamAddOptions, TremulaError, TsAddOptions, Value,
 };
 
-const DEFAULT_TREMULA_BIN: &str = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula";
+const DEFAULT_TREMULA_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tremula/bin/tremula");
 
 fn tremula_bin() -> Option<PathBuf> {
     let path = std::env::var("TREMULA_BIN")

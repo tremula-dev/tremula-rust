@@ -1,4 +1,4 @@
-//! Official async Rust client SDK for [Tremula](https://github.com/stephenbelanger/tremula).
+//! Official async Rust client SDK for [Tremula](https://github.com/tremula-dev/tremula).
 //!
 //! Provides both a multiplexed single-node [`Client`] (TCP, TLS, and Unix sockets) and a
 //! topology-aware [`ClusterClient`] with FNV-1a slot routing, read-your-writes stickiness,

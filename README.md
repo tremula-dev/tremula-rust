@@ -1,6 +1,6 @@
 # tremula-rust
 
-Official async Rust client SDK for [Tremula](https://github.com/stephenbelanger/tremula).
+Official async Rust client SDK for [Tremula](https://github.com/tremula-dev/tremula).
 
 ## Features
 
