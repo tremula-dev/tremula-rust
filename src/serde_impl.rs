@@ -16,6 +16,7 @@ use serde::ser::{
 use crate::client::{Client, SetOptions};
 use crate::cluster::ClusterClient;
 use crate::error::{Result, TremulaError};
+use crate::identified::{IdentifiedClient, IdentifiedClusterClient};
 use crate::value::{Map, Value};
 
 impl ser::Error for TremulaError {
@@ -1183,101 +1184,62 @@ impl<'de> VariantAccess<'de> for VariantDeserializer {
 }
 
 // ---------------------------------------------------------------------------
-// Ergonomic typed methods on Client & ClusterClient
+// Ergonomic typed methods on all clients
 // ---------------------------------------------------------------------------
 
-impl Client {
-    /// Fetches the value at `path` and deserializes it into `T`.
-    ///
-    /// Returns `Ok(None)` when the path does not exist or holds `Value::Null`.
-    pub async fn get_as<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
-        self.get_as_with_consistency(path, None).await
-    }
+macro_rules! typed_operations {
+    ($client:ident) => {
+        impl $client {
+            /// Fetches the value at `path` and deserializes it into `T`.
+            ///
+            /// Returns `Ok(None)` when the path does not exist or holds `Value::Null`.
+            pub async fn get_as<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+                self.get_as_with_consistency(path, None).await
+            }
 
-    /// Fetches the value at `path` with an explicit read consistency level and
-    /// deserializes it into `T`.
-    ///
-    /// Returns `Ok(None)` when the path does not exist or holds `Value::Null`.
-    pub async fn get_as_with_consistency<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        consistency: Option<&str>,
-    ) -> Result<Option<T>> {
-        match self.get_with_consistency(path, consistency).await? {
-            Value::Null => Ok(None),
-            val => Ok(Some(from_value(val)?)),
+            /// Fetches the value at `path` with an explicit read consistency level and
+            /// deserializes it into `T`.
+            ///
+            /// Returns `Ok(None)` when the path does not exist or holds `Value::Null`.
+            pub async fn get_as_with_consistency<T: DeserializeOwned>(
+                &self,
+                path: &str,
+                consistency: Option<&str>,
+            ) -> Result<Option<T>> {
+                match self.get_with_consistency(path, consistency).await? {
+                    Value::Null => Ok(None),
+                    val => Ok(Some(from_value(val)?)),
+                }
+            }
+
+            /// Serializes `value` into a Tremula [`Value`] and writes it at `path` with `opts`.
+            pub async fn set_typed<T: Serialize>(
+                &self,
+                path: &str,
+                value: &T,
+                opts: SetOptions,
+            ) -> Result<bool> {
+                let encoded = to_value(value)?;
+                self.set_with_options(path, encoded, opts).await
+            }
+
+            /// Serializes `value` into a Tremula [`Value`] and merges it into the map at `path`.
+            pub async fn merge_typed<T: Serialize>(
+                &self,
+                path: &str,
+                value: &T,
+                opts: SetOptions,
+            ) -> Result<bool> {
+                let encoded = to_value(value)?;
+                self.call("merge", Some(path), Some(encoded), opts.into_map())
+                    .await?
+                    .into_bool()
+            }
         }
-    }
-
-    /// Serializes `value` into a Tremula [`Value`] and writes it at `path` with `opts`.
-    pub async fn set_typed<T: Serialize>(
-        &self,
-        path: &str,
-        value: &T,
-        opts: SetOptions,
-    ) -> Result<bool> {
-        let encoded = to_value(value)?;
-        self.set_with_options(path, encoded, opts).await
-    }
-
-    /// Serializes `value` into a Tremula [`Value`] and merges it into the map at `path`.
-    pub async fn merge_typed<T: Serialize>(
-        &self,
-        path: &str,
-        value: &T,
-        opts: SetOptions,
-    ) -> Result<bool> {
-        let encoded = to_value(value)?;
-        self.call("merge", Some(path), Some(encoded), opts.into_map())
-            .await?
-            .into_bool()
-    }
+    };
 }
 
-impl ClusterClient {
-    /// Fetches the value at `path` and deserializes it into `T`.
-    ///
-    /// Returns `Ok(None)` when the path does not exist or holds `Value::Null`.
-    pub async fn get_as<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
-        self.get_as_with_consistency(path, None).await
-    }
-
-    /// Fetches the value at `path` with an explicit read consistency level and
-    /// deserializes it into `T`.
-    ///
-    /// Returns `Ok(None)` when the path does not exist or holds `Value::Null`.
-    pub async fn get_as_with_consistency<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        consistency: Option<&str>,
-    ) -> Result<Option<T>> {
-        match self.get_with_consistency(path, consistency).await? {
-            Value::Null => Ok(None),
-            val => Ok(Some(from_value(val)?)),
-        }
-    }
-
-    /// Serializes `value` into a Tremula [`Value`] and writes it at `path` with `opts`.
-    pub async fn set_typed<T: Serialize>(
-        &self,
-        path: &str,
-        value: &T,
-        opts: SetOptions,
-    ) -> Result<bool> {
-        let encoded = to_value(value)?;
-        self.set_with_options(path, encoded, opts).await
-    }
-
-    /// Serializes `value` into a Tremula [`Value`] and merges it into the map at `path`.
-    pub async fn merge_typed<T: Serialize>(
-        &self,
-        path: &str,
-        value: &T,
-        opts: SetOptions,
-    ) -> Result<bool> {
-        let encoded = to_value(value)?;
-        self.call("merge", Some(path), Some(encoded), opts.into_map())
-            .await?
-            .into_bool()
-    }
-}
+typed_operations!(Client);
+typed_operations!(ClusterClient);
+typed_operations!(IdentifiedClient);
+typed_operations!(IdentifiedClusterClient);

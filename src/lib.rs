@@ -9,6 +9,8 @@ pub mod client;
 pub mod cluster;
 pub mod error;
 pub mod frame;
+pub mod identified;
+mod operations;
 pub mod router;
 #[cfg(feature = "serde")]
 pub mod serde_impl;
@@ -16,8 +18,9 @@ pub mod subscription;
 pub mod value;
 
 pub use client::{
-    BatchGuard, Client, ClientConfig, ExpireOptions, MergeOptions, SetOptions, StreamAddOptions,
-    TlsConfig, TsAddOptions, DEFAULT_PORT, DEFAULT_SUBSCRIPTION_BUFFER, MAX_PIPELINE_BATCH,
+    BatchGuard, Client, ClientConfig, ExpireOptions, MergeOptions, PluginAttachOptions, SetOptions,
+    StreamAddOptions, TlsConfig, TsAddOptions, DEFAULT_PORT, DEFAULT_SUBSCRIPTION_BUFFER,
+    MAX_PIPELINE_BATCH,
 };
 pub use cluster::{
     is_write_op, ClusterClient, ClusterConfig, NodeInfo, WriteId, WriteIdTracker,
@@ -28,6 +31,7 @@ pub use frame::{
     Frame, FrameFlags, FrameType, Request, RequestPath, CONNECTION_ID, HEADER_LEN, MAX_FRAME_LEN,
     PROTOCOL_VERSION,
 };
+pub use identified::{IdentifiedClient, IdentifiedClusterClient};
 pub use router::{
     extract_leading_keys, fnv1a_64_segments, RouteResult, ShardRouter, DEFAULT_SLOTS,
 };

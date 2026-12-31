@@ -12,7 +12,9 @@ use tokio::task::JoinHandle;
 
 use crate::cbor::{decode_error, decode_value};
 use crate::error::{Result, TremulaError};
-use crate::frame::{Frame, FrameFlags, FrameType, Request, RequestPath, CONNECTION_ID};
+use crate::frame::{Frame, FrameFlags, FrameType, Request, CONNECTION_ID};
+use crate::identified::{IdentifiedClient, Identity};
+use crate::operations::plain_request;
 use crate::subscription::Subscription;
 use crate::value::{Map, Value};
 
@@ -20,6 +22,8 @@ use crate::value::{Map, Value};
 pub const DEFAULT_PORT: u16 = 7420;
 /// Maximum number of requests encoded in a single pipelined batch.
 pub const MAX_PIPELINE_BATCH: usize = 16_384;
+/// The least that operations which change plugins or check all data get, whatever the timeout for requests is.
+const SLOW_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default channel buffer size for live push subscriptions.
 pub const DEFAULT_SUBSCRIPTION_BUFFER: usize = 64;
 
@@ -106,6 +110,7 @@ impl ClientConfig {
         self
     }
 
+    /// Changes of plugins, and `gate.check`, get at least two minutes, because they can take that long.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
@@ -450,6 +455,71 @@ impl TsAddOptions {
     }
 }
 
+/// Options for [`Client::plugin_attach`]. What isn't given isn't sent, and stays as it is for a plugin that is
+/// attached already.
+#[derive(Debug, Clone, Default)]
+pub struct PluginAttachOptions {
+    pub component: Option<String>,
+    pub settings: Option<String>,
+    pub report: Option<bool>,
+    pub instructions: Option<i64>,
+    pub isolated: Option<bool>,
+    pub force: bool,
+}
+
+impl PluginAttachOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The hash of the component, from [`Client::plugin_put`].
+    pub fn component(mut self, digest: impl Into<String>) -> Self {
+        self.component = Some(digest.into());
+        self
+    }
+
+    /// The hash of the settings, from [`Client::plugin_put`].
+    pub fn settings(mut self, digest: impl Into<String>) -> Self {
+        self.settings = Some(digest.into());
+        self
+    }
+
+    /// Whether a gate only counts what it would refuse, instead of refusing it.
+    pub fn report(mut self, report: bool) -> Self {
+        self.report = Some(report);
+        self
+    }
+
+    /// How many instructions a call may take.
+    pub fn instructions(mut self, instructions: i64) -> Self {
+        self.instructions = Some(instructions);
+        self
+    }
+
+    /// Whether each call gets a memory of its own, which is slow.
+    pub fn isolated(mut self, isolated: bool) -> Self {
+        self.isolated = Some(isolated);
+        self
+    }
+
+    /// Whether to go on although something that is there already would be refused.
+    pub fn force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
+    }
+
+    pub(crate) fn on(self, request: Request) -> Request {
+        let mode = |report| if report { "report" } else { "enforce" };
+        request
+            .with_opt("component", self.component)
+            .with_opt("settings", self.settings)
+            .with_opt("mode", self.report.map(mode))
+            .with_opt("instructions", self.instructions)
+            .with_opt("isolated", self.isolated)
+            .with_opt("force", self.force.then_some(true))
+    }
+}
+
 /// A precondition guard evaluated atomically before a `batch` runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchGuard {
@@ -770,6 +840,22 @@ impl Client {
         Self { inner }
     }
 
+    /// This client on behalf of somebody who uses the application, such as `tremula_map! { "user" => 17 }`. What that
+    /// means is up to the gates (see `guides/GATES.md` of the server). It uses the same connection.
+    ///
+    /// Fails if there is no identity: a request without one is from the application itself, which may do everything
+    /// that its token allows.
+    ///
+    /// ```no_run
+    /// # async fn example(client: tremula::Client, user_id: Option<i64>) -> tremula::Result<()> {
+    /// client.with_identity(user_id)?.get("orders.17").await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_identity(&self, identity: impl Into<Value>) -> Result<IdentifiedClient> {
+        let identity = Identity::new(identity.into())?;
+        Ok(IdentifiedClient::new(self.clone(), identity))
+    }
+
     /// Closes the client connection and wakes all pending callers.
     pub fn close(&self) {
         self.inner.shut_down("client closed");
@@ -780,61 +866,21 @@ impl Client {
         self.inner.state.lock().unwrap().closed
     }
 
-    /// Sends a command request with optional text path, value, and options map.
-    pub async fn call(
-        &self,
-        op: &str,
-        path: Option<&str>,
-        value: Option<Value>,
-        opts: Option<Map>,
-    ) -> Result<Value> {
-        let req = Request {
-            op: op.to_owned(),
-            path: path.map(|p| RequestPath::Text(p.to_owned())),
-            value: value.filter(|v| !v.is_null()),
-            opts: opts.filter(|m| !m.is_empty()),
-        };
-        self.call_request(&req).await
-    }
-
-    /// Sends a command using a raw binary path plan (`"PI"`) or prepared handle (`"PH"`)
-    /// with optional positional `params`.
-    pub async fn call_plan(
-        &self,
-        op: &str,
-        plan: &[u8],
-        value: Option<Value>,
-        params: Option<Vec<Value>>,
-        opts: Option<Map>,
-    ) -> Result<Value> {
-        let mut merged_opts = opts.unwrap_or_default();
-        if let Some(p) = params {
-            merged_opts.insert("params".into(), Value::Array(p));
-        }
-        let req = Request {
-            op: op.to_owned(),
-            path: Some(RequestPath::Binary(plan.to_vec())),
-            value: value.filter(|v| !v.is_null()),
-            opts: if merged_opts.is_empty() {
-                None
-            } else {
-                Some(merged_opts)
-            },
-        };
-        self.call_request(&req).await
-    }
-
-    /// Prepares a path expression on this connection and returns its 6-byte `"PH"` handle.
-    pub async fn prepare_path(&self, path: &str) -> Result<Vec<u8>> {
-        self.call("path.prepare", Some(path), None, None)
-            .await?
-            .into_bytes()
-    }
-
     /// Sends a pre-built [`Request`] and awaits its decoded response.
     pub async fn call_request(&self, request: &Request) -> Result<Value> {
-        self.call_request_with_flags(request, false, self.inner.request_timeout)
+        self.call_request_with_flags(request, false, self.timeout_for(request))
             .await
+    }
+
+    /// Some operations wait for all nodes, or look at everything there is, and must not count as broken until then.
+    fn timeout_for(&self, request: &Request) -> Option<Duration> {
+        let timeout = self.inner.request_timeout?;
+        Some(match request.op.as_str() {
+            "gate.check" | "plugin.attach" | "plugin.detach" | "plugin.prune" => {
+                timeout.max(SLOW_OPERATION_TIMEOUT)
+            }
+            _ => timeout,
+        })
     }
 
     /// Sends a [`Request`] with explicit `forwarded` flag and optional per-call `timeout`.
@@ -897,20 +943,19 @@ impl Client {
         value: Option<Value>,
         opts: Option<Map>,
     ) -> Result<()> {
+        self.send_unanswered(&plain_request(op, path, value, opts))
+            .await
+    }
+
+    pub(crate) async fn send_unanswered(&self, request: &Request) -> Result<()> {
         if self.is_closed() {
             return Err(self.inner.closed_error());
         }
-        let req = Request {
-            op: op.to_owned(),
-            path: path.map(|p| RequestPath::Text(p.to_owned())),
-            value: value.filter(|v| !v.is_null()),
-            opts: opts.filter(|m| !m.is_empty()),
-        };
         let frame = Frame::new(
             FrameType::Request,
             FrameFlags::NO_REPLY,
             CONNECTION_ID,
-            req.encode_cbor(),
+            request.encode_cbor(),
         );
         let encoded = frame.encode()?;
         self.write_all_flushed(&encoded).await
@@ -918,15 +963,29 @@ impl Client {
 
     /// Sends multiple requests in pipelined coalesced writes and returns their results in order.
     pub async fn pipeline(&self, requests: &[Request]) -> Result<Vec<Value>> {
+        self.pipeline_each(requests).await?.into_iter().collect()
+    }
+
+    /// Like `pipeline`, with the outcome of each request. If this fails as a whole, none of them was sent.
+    pub(crate) async fn pipeline_each(&self, requests: &[Request]) -> Result<Vec<Result<Value>>> {
         let mut results = Vec::with_capacity(requests.len());
         for chunk in requests.chunks(MAX_PIPELINE_BATCH) {
-            let chunk_results = self.pipeline_batch(chunk).await?;
-            results.extend(chunk_results);
+            match self.pipeline_batch(chunk).await {
+                Ok(more) => results.extend(more),
+                Err(err) if results.is_empty() => return Err(err),
+                Err(err) => {
+                    let reason = err.to_string();
+                    results.push(Err(err));
+                    let closed = || Err(TremulaError::Closed(reason.clone()));
+                    results.resize_with(requests.len(), closed);
+                    break;
+                }
+            }
         }
         Ok(results)
     }
 
-    async fn pipeline_batch(&self, chunk: &[Request]) -> Result<Vec<Value>> {
+    async fn pipeline_batch(&self, chunk: &[Request]) -> Result<Vec<Result<Value>>> {
         let mut waiters = Vec::with_capacity(chunk.len());
         let mut buf = Vec::with_capacity(chunk.len() * 48);
 
@@ -957,41 +1016,28 @@ impl Client {
         }
 
         if let Err(err) = self.write_all_flushed(&buf).await {
+            // Everybody who waits is told by this.
             self.inner
                 .shut_down(format!("pipeline write interrupted: {err}"));
-            return Err(err);
         }
 
         let mut results = Vec::with_capacity(waiters.len());
-        let mut first_err: Option<TremulaError> = None;
-        for (_, rx) in waiters {
-            let frame = match self.inner.request_timeout {
-                Some(dur) => match tokio::time::timeout(dur, rx).await {
-                    Ok(Ok(f)) => f,
-                    Ok(Err(_)) => return Err(self.inner.closed_error()),
-                    Err(_) => return Err(TremulaError::Timeout),
-                },
-                None => match rx.await {
-                    Ok(f) => f,
-                    Err(_) => return Err(self.inner.closed_error()),
-                },
+        let mut late = false;
+        for (request, (_, rx)) in chunk.iter().zip(waiters) {
+            let frame = match self.timeout_for(request) {
+                Some(dur) => {
+                    let dur = if late { Duration::ZERO } else { dur };
+                    match tokio::time::timeout(dur, rx).await {
+                        Ok(reply) => reply.map_err(|_| self.inner.closed_error()),
+                        Err(_) => {
+                            late = true;
+                            Err(TremulaError::Timeout)
+                        }
+                    }
+                }
+                None => rx.await.map_err(|_| self.inner.closed_error()),
             };
-            match unwrap_frame(frame) {
-                Ok(val) => {
-                    if first_err.is_none() {
-                        results.push(val);
-                    }
-                }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-
-        if let Some(err) = first_err {
-            return Err(err);
+            results.push(frame.and_then(unwrap_frame));
         }
         Ok(results)
     }
@@ -1016,54 +1062,11 @@ impl Client {
 
     // --- Live Push Subscriptions ---
 
-    /// Watches changes at, below, or above `path` (use `"."` for the entire tree).
-    pub async fn watch(&self, path: &str) -> Result<Subscription> {
-        self.watch_with_buffer(path, DEFAULT_SUBSCRIPTION_BUFFER)
-            .await
-    }
-
-    /// Watches `path` with an explicit local event buffer size.
-    pub async fn watch_with_buffer(&self, path: &str, buffer_size: usize) -> Result<Subscription> {
-        let req = Request::new("watch").with_path(path);
-        self.subscribe(&req, buffer_size).await
-    }
-
-    /// Follows entries appended to a stream at `path`, replaying after `after` (use `"$"` for live only).
-    pub async fn stream_follow(&self, path: &str, after: &str) -> Result<Subscription> {
-        self.stream_follow_with_buffer(path, after, DEFAULT_SUBSCRIPTION_BUFFER)
-            .await
-    }
-
-    /// Follows a stream with an explicit local event buffer size.
-    pub async fn stream_follow_with_buffer(
+    pub(crate) async fn subscribe(
         &self,
-        path: &str,
-        after: &str,
+        request: Request,
         buffer_size: usize,
     ) -> Result<Subscription> {
-        let req = Request::new("stream.follow")
-            .with_path(path)
-            .with_opt("after", after);
-        self.subscribe(&req, buffer_size).await
-    }
-
-    /// Opens a live query subscription that emits an `initial` result and `update` events on changes.
-    pub async fn live_query(&self, query_path: &str) -> Result<Subscription> {
-        self.live_query_with_buffer(query_path, DEFAULT_SUBSCRIPTION_BUFFER)
-            .await
-    }
-
-    /// Opens a live query subscription with an explicit local event buffer size.
-    pub async fn live_query_with_buffer(
-        &self,
-        query_path: &str,
-        buffer_size: usize,
-    ) -> Result<Subscription> {
-        let req = Request::new("live_query").with_path(query_path);
-        self.subscribe(&req, buffer_size).await
-    }
-
-    async fn subscribe(&self, request: &Request, buffer_size: usize) -> Result<Subscription> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (event_tx, event_rx) = mpsc::channel(buffer_size.max(1));
         let lagged = Arc::new(AtomicBool::new(false));
@@ -1149,7 +1152,7 @@ impl Client {
         }
 
         let was_active = self
-            .call("unsubscribe", None, Some(Value::Int(i64::from(id))), None)
+            .send(Request::new("unsubscribe").with_value(i64::from(id)))
             .await?
             .into_bool()?;
         self.inner.state.lock().unwrap().subscriptions.remove(&id);
@@ -1157,11 +1160,7 @@ impl Client {
         Ok(was_active)
     }
 
-    // --- Connection & Server Admin ---
-
-    pub async fn ping(&self, msg: Option<&str>) -> Result<Value> {
-        self.call("ping", None, msg.map(Value::from), None).await
-    }
+    // --- Handshake ---
 
     pub async fn hello(&self, token: Option<&str>) -> Result<Map> {
         let opts = token.map(|t| {
@@ -1178,862 +1177,9 @@ impl Client {
             .into_map()
     }
 
-    pub async fn info(&self) -> Result<Map> {
-        self.call("info", None, None, None).await?.into_map()
+    pub(crate) async fn send(&self, request: Request) -> Result<Value> {
+        self.call_request(&request).await
     }
-
-    pub async fn metrics(&self) -> Result<Map> {
-        self.call("metrics", None, None, None).await?.into_map()
-    }
-
-    pub async fn dbsize(&self) -> Result<i64> {
-        self.call("dbsize", None, None, None).await?.into_i64()
-    }
-
-    pub async fn flush(&self) -> Result<bool> {
-        self.call("flush", None, None, None).await?.into_bool()
-    }
-
-    pub async fn save(&self, all: bool) -> Result<i64> {
-        let opts = if all {
-            let mut m = Map::new();
-            m.insert("all".into(), Value::Bool(true));
-            Some(m)
-        } else {
-            None
-        };
-        self.call("save", None, None, opts).await?.into_i64()
-    }
-
-    pub async fn memory_usage(&self, path: &str) -> Result<Option<i64>> {
-        match self.call("memory.usage", Some(path), None, None).await? {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_i64()?)),
-        }
-    }
-
-    pub async fn memory_stats(&self) -> Result<Map> {
-        self.call("memory.stats", None, None, None)
-            .await?
-            .into_map()
-    }
-
-    pub async fn memory_top(&self, limit: i64) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("limit".into(), Value::Int(limit));
-        self.call("memory.top", None, None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn shard_set_depth(&self, prefix: &str, depth: usize) -> Result<bool> {
-        self.call(
-            "shard.set_depth",
-            Some(prefix),
-            Some(Value::Int(depth as i64)),
-            None,
-        )
-        .await?
-        .into_bool()
-    }
-
-    pub async fn shard_del_depth(&self, prefix: &str) -> Result<bool> {
-        self.call("shard.del_depth", Some(prefix), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn shard_rules(&self) -> Result<Map> {
-        self.call("shard.rules", None, None, None).await?.into_map()
-    }
-
-    pub async fn shard_route(&self, path: &str) -> Result<Map> {
-        self.call("shard.route", Some(path), None, None)
-            .await?
-            .into_map()
-    }
-
-    pub async fn shard_stats(&self) -> Result<Vec<Value>> {
-        self.call("shard.stats", None, None, None)
-            .await?
-            .into_array()
-    }
-
-    pub async fn cluster_topology(&self) -> Result<Map> {
-        self.call("cluster.topology", None, None, None)
-            .await?
-            .into_map()
-    }
-
-    pub async fn cluster_drain(&self, node: Option<&str>) -> Result<Map> {
-        self.call("cluster.drain", None, node.map(Value::from), None)
-            .await?
-            .into_map()
-    }
-
-    pub async fn cluster_upgrade(&self) -> Result<Map> {
-        self.call("cluster.upgrade", None, None, None)
-            .await?
-            .into_map()
-    }
-
-    // --- Tree Operations ---
-
-    pub async fn get(&self, path: &str) -> Result<Value> {
-        self.get_with_consistency(path, None).await
-    }
-
-    pub async fn get_with_consistency(
-        &self,
-        path: &str,
-        consistency: Option<&str>,
-    ) -> Result<Value> {
-        self.call("get", Some(path), None, consistency_opts(consistency))
-            .await
-    }
-
-    pub async fn get_meta(&self, path: &str) -> Result<Option<Map>> {
-        self.get_meta_with_consistency(path, None).await
-    }
-
-    pub async fn get_meta_with_consistency(
-        &self,
-        path: &str,
-        consistency: Option<&str>,
-    ) -> Result<Option<Map>> {
-        match self
-            .call("get_meta", Some(path), None, consistency_opts(consistency))
-            .await?
-        {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_map()?)),
-        }
-    }
-
-    pub async fn set(&self, path: &str, value: impl Into<Value>) -> Result<bool> {
-        self.set_with_options(path, value, SetOptions::default())
-            .await
-    }
-
-    pub async fn set_with_options(
-        &self,
-        path: &str,
-        value: impl Into<Value>,
-        opts: SetOptions,
-    ) -> Result<bool> {
-        self.call("set", Some(path), Some(value.into()), opts.into_map())
-            .await?
-            .into_bool()
-    }
-
-    pub async fn merge(&self, path: &str, value: impl Into<Value>) -> Result<bool> {
-        self.merge_with_options(path, value, MergeOptions::default())
-            .await
-    }
-
-    pub async fn merge_with_options(
-        &self,
-        path: &str,
-        value: impl Into<Value>,
-        opts: MergeOptions,
-    ) -> Result<bool> {
-        self.call("merge", Some(path), Some(value.into()), opts.into_map())
-            .await?
-            .into_bool()
-    }
-
-    pub async fn del(&self, path: &str) -> Result<i64> {
-        self.call("del", Some(path), None, None).await?.into_i64()
-    }
-
-    pub async fn exists(&self, path: &str) -> Result<bool> {
-        self.call("exists", Some(path), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn node_type(&self, path: &str) -> Result<String> {
-        self.call("type", Some(path), None, None)
-            .await?
-            .into_string()
-    }
-
-    pub async fn children(&self, path: Option<&str>) -> Result<Vec<String>> {
-        let items = self
-            .call("children", path, None, None)
-            .await?
-            .into_array()?;
-        items.into_iter().map(Value::into_string).collect()
-    }
-
-    pub async fn incr(&self, path: &str, delta: i64) -> Result<i64> {
-        let value = if delta == 1 {
-            None
-        } else {
-            Some(Value::Int(delta))
-        };
-        self.call("incr", Some(path), value, None).await?.into_i64()
-    }
-
-    pub async fn decr(&self, path: &str, delta: i64) -> Result<i64> {
-        let value = if delta == 1 {
-            None
-        } else {
-            Some(Value::Int(delta))
-        };
-        self.call("decr", Some(path), value, None).await?.into_i64()
-    }
-
-    pub async fn incr_float(&self, path: &str, delta: f64) -> Result<f64> {
-        self.call("incr_float", Some(path), Some(Value::Float(delta)), None)
-            .await?
-            .into_f64()
-    }
-
-    pub async fn toggle(&self, path: &str) -> Result<bool> {
-        self.call("toggle", Some(path), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn expire(&self, path: &str, opts: ExpireOptions) -> Result<bool> {
-        self.call("expire", Some(path), None, opts.into_map())
-            .await?
-            .into_bool()
-    }
-
-    pub async fn persist(&self, path: &str) -> Result<bool> {
-        self.call("persist", Some(path), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn touch(&self, path: &str) -> Result<bool> {
-        self.call("touch", Some(path), None, None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn pttl(&self, path: &str) -> Result<i64> {
-        self.call("pttl", Some(path), None, None).await?.into_i64()
-    }
-
-    pub async fn ttl(&self, path: &str) -> Result<i64> {
-        let ms = self.pttl(path).await?;
-        Ok(if ms < 0 { ms } else { (ms + 500) / 1000 })
-    }
-
-    pub async fn batch(
-        &self,
-        ops: &[Request],
-        guards: &[BatchGuard],
-        path: Option<&str>,
-        consistency: Option<&str>,
-    ) -> Result<Map> {
-        let mut opts = consistency_opts(consistency).unwrap_or_default();
-        if !guards.is_empty() {
-            opts.insert(
-                "guards".into(),
-                Value::Array(guards.iter().map(BatchGuard::to_value).collect()),
-            );
-        }
-        let op_values: Vec<Value> = ops.iter().map(Request::to_value).collect();
-        self.call(
-            "batch",
-            path,
-            Some(Value::Array(op_values)),
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_map()
-    }
-
-    // --- Leases ---
-
-    pub async fn lease_acquire(&self, path: &str, ttl_ms: i64, owner: &str) -> Result<Map> {
-        let mut opts = Map::new();
-        opts.insert("ttl_ms".into(), Value::Int(ttl_ms));
-        self.call(
-            "lease.acquire",
-            Some(path),
-            Some(Value::String(owner.to_owned())),
-            Some(opts),
-        )
-        .await?
-        .into_map()
-    }
-
-    pub async fn lease_renew(&self, path: &str, fence: i64, ttl_ms: i64) -> Result<Map> {
-        let mut opts = Map::new();
-        opts.insert("ttl_ms".into(), Value::Int(ttl_ms));
-        self.call(
-            "lease.renew",
-            Some(path),
-            Some(Value::Int(fence)),
-            Some(opts),
-        )
-        .await?
-        .into_map()
-    }
-
-    pub async fn lease_release(&self, path: &str, fence: i64) -> Result<bool> {
-        self.call("lease.release", Some(path), Some(Value::Int(fence)), None)
-            .await?
-            .into_bool()
-    }
-
-    // --- Lists ---
-
-    pub async fn list_push(&self, path: &str, values: Vec<Value>, left: bool) -> Result<i64> {
-        let opts = if left {
-            let mut m = Map::new();
-            m.insert("left".into(), Value::Bool(true));
-            Some(m)
-        } else {
-            None
-        };
-        self.call("list.push", Some(path), Some(Value::Array(values)), opts)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn list_pop(&self, path: &str, left: bool) -> Result<Value> {
-        let opts = if left {
-            let mut m = Map::new();
-            m.insert("left".into(), Value::Bool(true));
-            Some(m)
-        } else {
-            None
-        };
-        self.call("list.pop", Some(path), None, opts).await
-    }
-
-    pub async fn list_range(&self, path: &str, start: i64, stop: i64) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("start".into(), Value::Int(start));
-        opts.insert("stop".into(), Value::Int(stop));
-        self.call("list.range", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn list_len(&self, path: &str) -> Result<i64> {
-        self.call("list.len", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    // --- Sets ---
-
-    pub async fn set_add(&self, path: &str, members: Vec<Value>) -> Result<i64> {
-        self.call("set.add", Some(path), Some(Value::Array(members)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn set_rem(&self, path: &str, members: Vec<Value>) -> Result<i64> {
-        self.call("set.rem", Some(path), Some(Value::Array(members)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn set_members(&self, path: &str) -> Result<Vec<Value>> {
-        self.call("set.members", Some(path), None, None)
-            .await?
-            .into_set()
-    }
-
-    pub async fn set_is_member(&self, path: &str, member: impl Into<Value>) -> Result<bool> {
-        self.call("set.is_member", Some(path), Some(member.into()), None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn set_card(&self, path: &str) -> Result<i64> {
-        self.call("set.card", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    // --- Sorted Sets ---
-
-    pub async fn zset_add(&self, path: &str, entries: Vec<(Value, f64)>) -> Result<i64> {
-        let pairs: Vec<Value> = entries
-            .into_iter()
-            .map(|(m, s)| Value::Array(vec![m, Value::Float(s)]))
-            .collect();
-        self.call("zset.add", Some(path), Some(Value::Array(pairs)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn zset_rem(&self, path: &str, members: Vec<Value>) -> Result<i64> {
-        self.call("zset.rem", Some(path), Some(Value::Array(members)), None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn zset_score(&self, path: &str, member: impl Into<Value>) -> Result<Option<f64>> {
-        match self
-            .call("zset.score", Some(path), Some(member.into()), None)
-            .await?
-        {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_f64()?)),
-        }
-    }
-
-    pub async fn zset_rank(
-        &self,
-        path: &str,
-        member: impl Into<Value>,
-        reverse: bool,
-    ) -> Result<Option<i64>> {
-        let mut opts = Map::new();
-        opts.insert("reverse".into(), Value::Bool(reverse));
-        match self
-            .call("zset.rank", Some(path), Some(member.into()), Some(opts))
-            .await?
-        {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_i64()?)),
-        }
-    }
-
-    pub async fn zset_range(
-        &self,
-        path: &str,
-        start: i64,
-        stop: i64,
-        reverse: bool,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("start".into(), Value::Int(start));
-        opts.insert("stop".into(), Value::Int(stop));
-        opts.insert("reverse".into(), Value::Bool(reverse));
-        self.call("zset.range", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn zset_range_by_score(
-        &self,
-        path: &str,
-        min: Option<f64>,
-        max: Option<f64>,
-        limit: Option<i64>,
-        reverse: bool,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        if let Some(v) = min {
-            opts.insert("min".into(), Value::Float(v));
-        }
-        if let Some(v) = max {
-            opts.insert("max".into(), Value::Float(v));
-        }
-        if let Some(v) = limit {
-            opts.insert("limit".into(), Value::Int(v));
-        }
-        opts.insert("reverse".into(), Value::Bool(reverse));
-        self.call("zset.range_by_score", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn zset_incr(&self, path: &str, member: impl Into<Value>, delta: f64) -> Result<f64> {
-        let mut opts = Map::new();
-        opts.insert("delta".into(), Value::Float(delta));
-        self.call("zset.incr", Some(path), Some(member.into()), Some(opts))
-            .await?
-            .into_f64()
-    }
-
-    pub async fn zset_card(&self, path: &str) -> Result<i64> {
-        self.call("zset.card", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn zset_pop_min(&self, path: &str, count: Option<i64>) -> Result<Vec<Value>> {
-        let opts = count.map(|c| {
-            let mut m = Map::new();
-            m.insert("count".into(), Value::Int(c));
-            m
-        });
-        self.call("zset.pop_min", Some(path), None, opts)
-            .await?
-            .into_array()
-    }
-
-    pub async fn zset_pop_max(&self, path: &str, count: Option<i64>) -> Result<Vec<Value>> {
-        let opts = count.map(|c| {
-            let mut m = Map::new();
-            m.insert("count".into(), Value::Int(c));
-            m
-        });
-        self.call("zset.pop_max", Some(path), None, opts)
-            .await?
-            .into_array()
-    }
-
-    // --- Streams ---
-
-    pub async fn stream_add(
-        &self,
-        path: &str,
-        payload: Option<Value>,
-        opts: StreamAddOptions,
-    ) -> Result<String> {
-        self.call("stream.add", Some(path), payload, opts.into_map())
-            .await?
-            .into_string()
-    }
-
-    pub async fn stream_range(
-        &self,
-        path: &str,
-        start: &str,
-        end: &str,
-        count: Option<i64>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("start".into(), Value::String(start.to_owned()));
-        opts.insert("end".into(), Value::String(end.to_owned()));
-        if let Some(c) = count {
-            opts.insert("count".into(), Value::Int(c));
-        }
-        self.call("stream.range", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn stream_len(&self, path: &str) -> Result<i64> {
-        self.call("stream.len", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn stream_trim(
-        &self,
-        path: &str,
-        max_len: Option<i64>,
-        max_age_ms: Option<i64>,
-    ) -> Result<i64> {
-        let mut opts = Map::new();
-        if let Some(v) = max_len {
-            opts.insert("max_len".into(), Value::Int(v));
-        }
-        if let Some(v) = max_age_ms {
-            opts.insert("max_age_ms".into(), Value::Int(v));
-        }
-        self.call(
-            "stream.trim",
-            Some(path),
-            None,
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn stream_group_create(
-        &self,
-        path: &str,
-        group: &str,
-        start: &str,
-        mkstream: bool,
-    ) -> Result<bool> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        opts.insert("start".into(), Value::String(start.to_owned()));
-        if !mkstream {
-            opts.insert("mkstream".into(), Value::Bool(false));
-        }
-        self.call("stream.group.create", Some(path), None, Some(opts))
-            .await?
-            .into_bool()
-    }
-
-    pub async fn stream_group_read(
-        &self,
-        path: &str,
-        group: &str,
-        consumer: &str,
-        count: i64,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        opts.insert("consumer".into(), Value::String(consumer.to_owned()));
-        opts.insert("count".into(), Value::Int(count));
-        self.call("stream.group.read", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn stream_group_ack(&self, path: &str, group: &str, ids: &[&str]) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        let arr: Vec<Value> = ids.iter().map(|s| Value::String((*s).to_owned())).collect();
-        self.call(
-            "stream.group.ack",
-            Some(path),
-            Some(Value::Array(arr)),
-            Some(opts),
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn stream_group_pending(
-        &self,
-        path: &str,
-        group: &str,
-        consumer: Option<&str>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("group".into(), Value::String(group.to_owned()));
-        if let Some(c) = consumer {
-            opts.insert("consumer".into(), Value::String(c.to_owned()));
-        }
-        self.call("stream.group.pending", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    // --- Bloom, HLL, Time Series, Bitmaps ---
-
-    pub async fn bloom_add(
-        &self,
-        path: &str,
-        items: Vec<Value>,
-        capacity: Option<i64>,
-        error_rate: Option<f64>,
-    ) -> Result<i64> {
-        let mut opts = Map::new();
-        if let Some(c) = capacity {
-            opts.insert("capacity".into(), Value::Int(c));
-        }
-        if let Some(e) = error_rate {
-            opts.insert("error_rate".into(), Value::Float(e));
-        }
-        self.call(
-            "bloom.add",
-            Some(path),
-            Some(Value::Array(items)),
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn bloom_exists(&self, path: &str, item: impl Into<Value>) -> Result<bool> {
-        self.call("bloom.exists", Some(path), Some(item.into()), None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn bloom_info(&self, path: &str) -> Result<Option<Map>> {
-        match self.call("bloom.info", Some(path), None, None).await? {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_map()?)),
-        }
-    }
-
-    pub async fn hll_add(&self, path: &str, items: Vec<Value>) -> Result<bool> {
-        self.call("hll.add", Some(path), Some(Value::Array(items)), None)
-            .await?
-            .into_bool()
-    }
-
-    pub async fn hll_count(&self, path: &str) -> Result<i64> {
-        self.call("hll.count", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn hll_merge(&self, path: &str, sources: &[&str]) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert(
-            "sources".into(),
-            Value::Array(
-                sources
-                    .iter()
-                    .map(|s| Value::String((*s).to_owned()))
-                    .collect(),
-            ),
-        );
-        self.call("hll.merge", Some(path), None, Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn ts_add(&self, path: &str, value: f64, opts: TsAddOptions) -> Result<Vec<Value>> {
-        self.call(
-            "ts.add",
-            Some(path),
-            Some(Value::Float(value)),
-            opts.into_map(),
-        )
-        .await?
-        .into_array()
-    }
-
-    pub async fn ts_range(
-        &self,
-        path: &str,
-        from_ms: Option<i64>,
-        to_ms: Option<i64>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        if let Some(v) = from_ms {
-            opts.insert("from_ms".into(), Value::Int(v));
-        }
-        if let Some(v) = to_ms {
-            opts.insert("to_ms".into(), Value::Int(v));
-        }
-        self.call(
-            "ts.range",
-            Some(path),
-            None,
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_array()
-    }
-
-    pub async fn ts_latest(&self, path: &str) -> Result<Option<Vec<Value>>> {
-        match self.call("ts.latest", Some(path), None, None).await? {
-            Value::Null => Ok(None),
-            other => Ok(Some(other.into_array()?)),
-        }
-    }
-
-    pub async fn ts_aggregate(
-        &self,
-        path: &str,
-        agg: &str,
-        bucket_ms: i64,
-        from_ms: Option<i64>,
-        to_ms: Option<i64>,
-    ) -> Result<Vec<Value>> {
-        let mut opts = Map::new();
-        opts.insert("agg".into(), Value::String(agg.to_owned()));
-        opts.insert("bucket_ms".into(), Value::Int(bucket_ms));
-        if let Some(v) = from_ms {
-            opts.insert("from_ms".into(), Value::Int(v));
-        }
-        if let Some(v) = to_ms {
-            opts.insert("to_ms".into(), Value::Int(v));
-        }
-        self.call("ts.aggregate", Some(path), None, Some(opts))
-            .await?
-            .into_array()
-    }
-
-    pub async fn ts_len(&self, path: &str) -> Result<i64> {
-        self.call("ts.len", Some(path), None, None)
-            .await?
-            .into_i64()
-    }
-
-    pub async fn bit_get(&self, path: &str, offset: i64) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("offset".into(), Value::Int(offset));
-        self.call("bit.get", Some(path), None, Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn bit_set(&self, path: &str, offset: i64, value: i64) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("offset".into(), Value::Int(offset));
-        self.call("bit.set", Some(path), Some(Value::Int(value)), Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    pub async fn bit_count(&self, path: &str, start: Option<i64>, end: Option<i64>) -> Result<i64> {
-        let mut opts = Map::new();
-        if let Some(v) = start {
-            opts.insert("start".into(), Value::Int(v));
-        }
-        if let Some(v) = end {
-            opts.insert("end".into(), Value::Int(v));
-        }
-        self.call(
-            "bit.count",
-            Some(path),
-            None,
-            if opts.is_empty() { None } else { Some(opts) },
-        )
-        .await?
-        .into_i64()
-    }
-
-    pub async fn bit_op(&self, path: &str, op: &str, sources: &[&str]) -> Result<i64> {
-        let mut opts = Map::new();
-        opts.insert("op".into(), Value::String(op.to_owned()));
-        opts.insert(
-            "sources".into(),
-            Value::Array(
-                sources
-                    .iter()
-                    .map(|s| Value::String((*s).to_owned()))
-                    .collect(),
-            ),
-        );
-        self.call("bit.op", Some(path), None, Some(opts))
-            .await?
-            .into_i64()
-    }
-
-    // --- Secondary Indexes ---
-
-    pub async fn index_create(&self, name: &str, prefix: &str, field: &str) -> Result<Map> {
-        let mut opts = Map::new();
-        opts.insert("name".into(), Value::String(name.to_owned()));
-        opts.insert("field".into(), Value::String(field.to_owned()));
-        self.call("index.create", Some(prefix), None, Some(opts))
-            .await?
-            .into_map()
-    }
-
-    pub async fn index_drop(&self, name: &str) -> Result<bool> {
-        let mut opts = Map::new();
-        opts.insert("name".into(), Value::String(name.to_owned()));
-        self.call("index.drop", None, None, Some(opts))
-            .await?
-            .into_bool()
-    }
-
-    pub async fn index_list(&self) -> Result<Vec<Value>> {
-        self.call("index.list", None, None, None)
-            .await?
-            .into_array()
-    }
-
-    pub async fn index_query(
-        &self,
-        name: &str,
-        value: impl Into<Value>,
-        include_values: bool,
-    ) -> Result<Value> {
-        let mut opts = Map::new();
-        opts.insert("name".into(), Value::String(name.to_owned()));
-        if include_values {
-            opts.insert("include_values".into(), Value::Bool(true));
-        }
-        self.call("index.query", None, Some(value.into()), Some(opts))
-            .await
-    }
-}
-
-pub(crate) fn consistency_opts(consistency: Option<&str>) -> Option<Map> {
-    consistency.map(|c| {
-        let mut m = Map::new();
-        m.insert("consistency".into(), Value::String(c.to_owned()));
-        m
-    })
 }
 
 fn unwrap_frame(frame: Frame) -> Result<Value> {

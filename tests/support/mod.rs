@@ -1,7 +1,11 @@
-//! A server that answers what a test says, and remembers what it was asked.
+//! Real servers, and one that answers what a test says and remembers what it was asked.
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -82,4 +86,76 @@ pub fn topology(ports: &[u16]) -> Value {
         "epoch" => 1, "slot_count" => 256, "default_depth" => 1, "rules" => rules,
         "nodes" => Value::Map(nodes.collect()), "slots" => Value::Array(slots.collect()),
     })
+}
+
+/// Held while looking for ports and while starting servers. On macOS, a process that starts in between can inherit the
+/// socket of the search, and then keeps the port.
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// Free ports outside of the range from which the system takes those of outgoing connections, so that no other test gets
+/// them before the server does.
+pub fn allocate_ports(count: usize) -> Vec<u16> {
+    let _guard = STARTING.lock().unwrap();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let start = u64::from(std::process::id()) * 97;
+    let ports = std::iter::repeat_with(|| {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed);
+        10_000 + ((start + offset) % 20_000) as u16
+    });
+    let is_free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    ports.filter(is_free).take(count).collect()
+}
+
+pub struct ChildGuard {
+    child: Child,
+}
+
+impl ChildGuard {
+    pub fn spawn(bin: &Path, args: &[String]) -> Self {
+        let _guard = STARTING.lock().unwrap();
+        let child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", bin.display()));
+        Self { child }
+    }
+
+    pub fn kill_now(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub struct TempDirGuard {
+    pub path: PathBuf,
+}
+
+impl TempDirGuard {
+    pub fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{ts}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
