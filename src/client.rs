@@ -456,7 +456,7 @@ impl TsAddOptions {
 }
 
 /// Options for [`Client::plugin_attach`]. What isn't given isn't sent, and stays as it is for a plugin that is
-/// attached already.
+/// attached already, also with a new component.
 #[derive(Debug, Clone, Default)]
 pub struct PluginAttachOptions {
     pub component: Option<String>,
@@ -478,7 +478,7 @@ impl PluginAttachOptions {
         self
     }
 
-    /// The hash of the settings, from [`Client::plugin_put`].
+    /// The hash of the settings, from [`Client::plugin_put`]. An empty text removes them.
     pub fn settings(mut self, digest: impl Into<String>) -> Self {
         self.settings = Some(digest.into());
         self
